@@ -78,12 +78,30 @@ func (s *Server) handleUpdateBlocklist(w http.ResponseWriter, r *http.Request) {
 		existing.GroupIDs = payload.GroupIDs
 	}
 	existing.Enabled = payload.Enabled
+	if !existing.Enabled {
+		// Immediately cancel any hanging download for this list so Disable responds in <200ms.
+		s.deps.Filter.CancelBlocklistOp(id)
+		existing.State = "disabled"
+		existing.NextRetryAt = nil
+	} else {
+		if existing.RuleCount > 0 {
+			existing.State = "ok"
+		} else {
+			existing.State = "downloading"
+		}
+	}
 	if err := s.deps.Store.UpdateBlocklist(r.Context(), existing); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.deps.Filter.Reload(r.Context())
-	s.updateGauges()
+	if existing.Enabled && existing.RuleCount == 0 && existing.URL != "" {
+		go func(listID int64) {
+			_ = s.deps.Filter.RefreshBlocklist(context.Background(), listID)
+			s.updateGauges()
+		}(id)
+	} else {
+		s.deps.Filter.TriggerReload(s.updateGauges)
+	}
 	writeJSON(w, http.StatusOK, existing)
 }
 
@@ -93,6 +111,8 @@ func (s *Server) handleDeleteBlocklist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid blocklist id")
 		return
 	}
+	// Cancel any in-flight download for this list before deleting so Delete responds in <200ms.
+	s.deps.Filter.CancelBlocklistOp(id)
 	if err := s.deps.Store.DeleteBlocklist(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "blocklist not found")
@@ -101,8 +121,8 @@ func (s *Server) handleDeleteBlocklist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.deps.Filter.Reload(r.Context())
-	s.updateGauges()
+	s.deps.Filter.RemoveListCache(id)
+	s.deps.Filter.TriggerReload(s.updateGauges)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -113,6 +133,10 @@ func (s *Server) handleRefreshBlocklist(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.deps.Filter.RefreshBlocklist(r.Context(), id); err != nil {
+		if errors.Is(err, context.Canceled) {
+			writeError(w, http.StatusConflict, "refresh cancelled because the list was disabled or deleted")
+			return
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}

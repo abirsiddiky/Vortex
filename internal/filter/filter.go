@@ -197,6 +197,24 @@ type Engine struct {
 	cacheDir  string
 	version   string
 	retryBase time.Duration // optional test override for retry backoff
+
+	// Per-list in-flight operation tracker (short lock ONLY for map mutations, never across I/O).
+	opsMu    sync.Mutex
+	opsSeq   uint64
+	inflight map[int64]*listOp
+
+	// Coalesced background reload coordinator so Disable/Delete respond in <20ms while
+	// large 1.29M-rule compiles run off-request and swap atomically.
+	reloadMu      sync.Mutex
+	reloadRunning bool
+	reloadPending bool
+	reloadHooks   []func()
+}
+
+type listOp struct {
+	seq    uint64
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // New creates a new Filter Engine initialized from cfg and optional store.
@@ -204,10 +222,104 @@ func New(cfg config.FilterConfig, st store.ConfigStore, logger *slog.Logger) *En
 	if logger == nil {
 		logger = slog.Default()
 	}
-	e := &Engine{store: st, logger: logger, version: "dev"}
+	e := &Engine{
+		store:    st,
+		logger:   logger,
+		version:  "dev",
+		inflight: make(map[int64]*listOp),
+	}
 	e.cfg.Store(&cfg)
 	e.snap.Store(e.buildEmptySnapshot(cfg))
 	return e
+}
+
+// CancelBlocklistOp cancels any in-flight download or compile for blocklist id without blocking.
+func (e *Engine) CancelBlocklistOp(id int64) bool {
+	e.opsMu.Lock()
+	op, ok := e.inflight[id]
+	if ok {
+		delete(e.inflight, id)
+	}
+	e.opsMu.Unlock()
+	if ok && op.cancel != nil {
+		op.cancel()
+		return true
+	}
+	return false
+}
+
+// RemoveListCache deletes the on-disk cached payload for a deleted blocklist.
+func (e *Engine) RemoveListCache(id int64) {
+	e.removeListCache(id)
+}
+
+// TriggerReload schedules a coalesced background filter Reload without blocking HTTP handlers.
+// Multiple concurrent triggers coalesce into at most one queued rebuild after the active one.
+func (e *Engine) TriggerReload(onDone func()) {
+	e.reloadMu.Lock()
+	if onDone != nil {
+		e.reloadHooks = append(e.reloadHooks, onDone)
+	}
+	if e.reloadRunning {
+		e.reloadPending = true
+		e.reloadMu.Unlock()
+		return
+	}
+	e.reloadRunning = true
+	e.reloadMu.Unlock()
+
+	go func() {
+		for {
+			if err := e.Reload(context.Background()); err != nil {
+				e.logger.Error("background filter reload failed", "err", err)
+			}
+			e.reloadMu.Lock()
+			hooks := e.reloadHooks
+			e.reloadHooks = nil
+			again := e.reloadPending
+			e.reloadPending = false
+			if !again {
+				e.reloadRunning = false
+			}
+			e.reloadMu.Unlock()
+
+			for _, h := range hooks {
+				h()
+			}
+			if !again {
+				return
+			}
+		}
+	}()
+}
+
+// startListOp registers a per-list cancellable context (single-flight per list ID: if a prior
+// op is already running for the same list ID, it is cancelled cleanly before starting the new one).
+func (e *Engine) startListOp(parent context.Context, id int64) (context.Context, func()) {
+	opCtx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+
+	e.opsMu.Lock()
+	e.opsSeq++
+	seq := e.opsSeq
+	prev := e.inflight[id]
+	e.inflight[id] = &listOp{seq: seq, cancel: cancel, done: done}
+	e.opsMu.Unlock()
+
+	if prev != nil && prev.cancel != nil {
+		prev.cancel()
+	}
+
+	cleanup := func() {
+		cancel()
+		e.opsMu.Lock()
+		if cur, ok := e.inflight[id]; ok && cur.seq == seq {
+			delete(e.inflight, id)
+		}
+		e.opsMu.Unlock()
+		close(done)
+	}
+	return opCtx, cleanup
 }
 
 // SetOutboundDialer attaches the shared Happy-Eyeballs OutboundDialer for list downloads.
@@ -874,7 +986,10 @@ func (e *Engine) refreshBlocklistInternal(ctx context.Context, id int64, reloadA
 	if e.store == nil {
 		return ListRefreshResult{ID: id, Status: "unchanged"}, nil
 	}
-	bl, err := e.store.GetBlocklist(ctx, id)
+	opCtx, doneOp := e.startListOp(ctx, id)
+	defer doneOp()
+
+	bl, err := e.store.GetBlocklist(opCtx, id)
 	if err != nil {
 		return ListRefreshResult{ID: id, Status: "failed", Error: err.Error(), ErrorFriendly: netutil.FriendlyError(err)}, err
 	}
@@ -885,7 +1000,7 @@ func (e *Engine) refreshBlocklistInternal(ctx context.Context, id int64, reloadA
 	attemptAt := time.Now().UTC()
 	bl.State = "downloading"
 	bl.LastAttemptAt = &attemptAt
-	_ = e.store.UpdateBlocklist(ctx, bl)
+	_ = e.store.UpdateBlocklist(opCtx, bl)
 
 	dialFn, outbound, _, ver, retryBase := e.downloadSettings()
 	dlOpts := DownloadOptions{
@@ -896,11 +1011,11 @@ func (e *Engine) refreshBlocklistInternal(ctx context.Context, id int64, reloadA
 		UserAgent:    "Vortex/" + ver,
 		RetryBase:    retryBase,
 	}
-	res, err := DownloadListWithOptions(ctx, bl.URL, dlOpts)
+	res, err := DownloadListWithOptions(opCtx, bl.URL, dlOpts)
 	now := time.Now().UTC()
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return ListRefreshResult{ID: bl.ID, Name: bl.Name, Status: "cancelled", RuleCount: bl.RuleCount}, err
+		if errors.Is(err, context.Canceled) || opCtx.Err() == context.Canceled {
+			return ListRefreshResult{ID: bl.ID, Name: bl.Name, Status: "cancelled", RuleCount: bl.RuleCount}, context.Canceled
 		}
 		// Re-fetch latest metadata so we don't clobber a concurrent Disable/Delete!
 		latest, gerr := e.store.GetBlocklist(context.Background(), id)

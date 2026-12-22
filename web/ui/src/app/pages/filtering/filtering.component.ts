@@ -12,13 +12,12 @@ import {
 } from '../../models/vortex.models';
 import { StatusChipComponent } from '../../shared/status-chip.component';
 import { EmptyStateComponent } from '../../shared/empty-state.component';
-import { ConfirmBarComponent } from '../../shared/confirm-bar.component';
 
 type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
 
 @Component({
   selector: 'app-filtering',
-  imports: [FormsModule, DecimalPipe, StatusChipComponent, EmptyStateComponent, ConfirmBarComponent],
+  imports: [FormsModule, DecimalPipe, StatusChipComponent, EmptyStateComponent],
   styles: `
     .vtx-toolbar {
       display: flex;
@@ -172,13 +171,21 @@ type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
     }
 
     .vtx-col-actions {
-      width: 220px;
+      width: 250px;
       white-space: nowrap;
     }
 
     .vtx-col-actions .vtx-inline-actions {
       flex-wrap: nowrap;
       justify-content: flex-end;
+    }
+
+    .vtx-inline-confirm {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
     }
 
     .vtx-list-col {
@@ -303,15 +310,6 @@ type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
             <button class="vtx-btn vtx-btn--primary" type="submit">Add custom URL</button>
           </form>
 
-          <vtx-confirm-bar
-            [open]="pendingDeleteList() !== null"
-            [message]="'Remove ' + (pendingDeleteList()?.name || 'this list') + '? Its rules will stop applying immediately.'"
-            confirmLabel="Delete list"
-            cancelLabel="Cancel"
-            (confirmed)="confirmDeleteList()"
-            (cancelled)="pendingDeleteList.set(null)"
-          />
-
           @if (lists().length > 0) {
             <div class="vtx-table-wrap">
               <table class="vtx-table vtx-table--stack">
@@ -357,13 +355,58 @@ type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
                         <vtx-status-chip [status]="listStateStatus(l)" [label]="listStateLabel(l)" />
                       </td>
                       <td data-label="Actions" class="vtx-table__num vtx-col-actions">
-                        <div class="vtx-inline-actions">
-                          <button type="button" class="vtx-btn vtx-btn--compact" (click)="toggleList(l)">{{ l.enabled ? 'Disable' : 'Enable' }}</button>
-                          <button type="button" class="vtx-btn vtx-btn--compact" (click)="refreshList(l)">
-                            {{ l.state === 'failed' ? 'Retry now' : 'Update' }}
-                          </button>
-                          <button type="button" class="vtx-btn vtx-btn--compact vtx-btn--danger" (click)="pendingDeleteList.set(l)">Delete</button>
-                        </div>
+                        @if (pendingDeleteList()?.id === l.id) {
+                          <div class="vtx-inline-confirm">
+                            <span>Delete this list?</span>
+                            <button
+                              type="button"
+                              class="vtx-btn vtx-btn--compact vtx-btn--danger"
+                              [disabled]="isListBusy(l.id)"
+                              (click)="confirmDeleteList()"
+                            >
+                              {{ listPendingOp(l.id) === 'delete' ? 'Deleting…' : 'Yes' }}
+                            </button>
+                            <button
+                              type="button"
+                              class="vtx-btn vtx-btn--compact"
+                              [disabled]="isListBusy(l.id)"
+                              (click)="pendingDeleteList.set(null)"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        } @else {
+                          <div class="vtx-inline-actions">
+                            <button
+                              type="button"
+                              class="vtx-btn vtx-btn--compact"
+                              [disabled]="isListBusy(l.id)"
+                              (click)="toggleList(l)"
+                            >
+                              @if (listPendingOp(l.id) === 'toggle') {
+                                {{ l.enabled ? 'Enabling…' : 'Disabling…' }}
+                              } @else {
+                                {{ l.enabled ? 'Disable' : 'Enable' }}
+                              }
+                            </button>
+                            <button
+                              type="button"
+                              class="vtx-btn vtx-btn--compact"
+                              [disabled]="isListBusy(l.id)"
+                              (click)="refreshList(l)"
+                            >
+                              {{ listPendingOp(l.id) === 'refresh' ? 'Updating…' : (l.state === 'failed' ? 'Retry now' : 'Update') }}
+                            </button>
+                            <button
+                              type="button"
+                              class="vtx-btn vtx-btn--compact vtx-btn--danger"
+                              [disabled]="isListBusy(l.id)"
+                              (click)="pendingDeleteList.set(l)"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        }
                       </td>
                     </tr>
                   }
@@ -547,6 +590,7 @@ export class FilteringComponent implements OnInit {
   readonly catalogSearch = signal('');
   readonly subscribingId = signal<string | null>(null);
   readonly pendingDeleteList = signal<Blocklist | null>(null);
+  readonly pendingListOps = signal<Record<number, 'toggle' | 'refresh' | 'delete'>>({});
   readonly refreshingAll = signal(false);
   readonly expandedErrors = signal<Set<number>>(new Set());
 
@@ -647,20 +691,62 @@ export class FilteringComponent implements OnInit {
     });
   }
 
+  private setListPending(id: number, op: 'toggle' | 'refresh' | 'delete' | null): void {
+    this.pendingListOps.update((cur) => {
+      const next = { ...cur };
+      if (op === null) delete next[id];
+      else next[id] = op;
+      return next;
+    });
+  }
+
+  isListBusy(id: number): boolean {
+    return this.pendingListOps()[id] !== undefined;
+  }
+
+  listPendingOp(id: number): 'toggle' | 'refresh' | 'delete' | undefined {
+    return this.pendingListOps()[id];
+  }
+
   toggleList(l: Blocklist): void {
-    this.api.updateBlocklist(l.id, { ...l, enabled: !l.enabled }).subscribe(() => {
-      this.toast.show(`${l.name} ${l.enabled ? 'disabled' : 'enabled'}`);
-      this.load();
+    const prevLists = this.lists();
+    const nextEnabled = !l.enabled;
+    const optimisticState: Blocklist['state'] = nextEnabled ? (l.rule_count > 0 ? 'ok' : 'downloading') : 'disabled';
+    this.lists.set(prevLists.map((item) => (item.id === l.id ? { ...item, enabled: nextEnabled, state: optimisticState } : item)));
+    this.setListPending(l.id, 'toggle');
+
+    this.api.updateBlocklist(l.id, { ...l, enabled: nextEnabled }).subscribe({
+      next: (updated) => {
+        this.setListPending(l.id, null);
+        this.lists.update((cur) => cur.map((item) => (item.id === l.id ? updated : item)));
+        this.toast.show(`${l.name} ${nextEnabled ? 'enabled' : 'disabled'}`);
+        this.api.getFilterStatus().subscribe((st) => this.status.set(st));
+      },
+      error: (err) => {
+        this.setListPending(l.id, null);
+        this.lists.set(prevLists);
+        this.toast.error(err?.error?.error || `Could not ${nextEnabled ? 'enable' : 'disable'} ${l.name}.`);
+      },
     });
   }
 
   refreshList(l: Blocklist): void {
+    const prevLists = this.lists();
+    this.lists.update((cur) => cur.map((item) => (item.id === l.id ? { ...item, state: 'downloading' } : item)));
+    this.setListPending(l.id, 'refresh');
     this.api.refreshBlocklist(l.id).subscribe({
-      next: () => {
-        this.toast.show(`Updated ${l.name}`);
+      next: (updated) => {
+        this.setListPending(l.id, null);
+        this.lists.update((cur) => cur.map((item) => (item.id === l.id ? updated : item)));
+        this.toast.show(`Updated ${l.name} (${updated.rule_count.toLocaleString()} rules)`);
+        this.api.getFilterStatus().subscribe((st) => this.status.set(st));
+      },
+      error: (err) => {
+        this.setListPending(l.id, null);
+        this.lists.set(prevLists);
+        this.toast.error(err?.error?.error || `Could not refresh ${l.name}.`);
         this.load();
       },
-      error: () => this.toast.error(`Could not refresh ${l.name}.`),
     });
   }
 
@@ -738,15 +824,22 @@ export class FilteringComponent implements OnInit {
   confirmDeleteList(): void {
     const target = this.pendingDeleteList();
     if (!target) return;
+    const prevLists = this.lists();
+    this.setListPending(target.id, 'delete');
+    this.lists.set(prevLists.filter((item) => item.id !== target.id));
+
     this.api.deleteBlocklist(target.id).subscribe({
       next: () => {
+        this.setListPending(target.id, null);
         this.pendingDeleteList.set(null);
         this.toast.show(`Removed ${target.name}`);
         this.load();
       },
-      error: () => {
+      error: (err) => {
+        this.setListPending(target.id, null);
         this.pendingDeleteList.set(null);
-        this.toast.error(`Could not delete ${target.name}.`);
+        this.lists.set(prevLists);
+        this.toast.error(err?.error?.error || `Could not delete ${target.name}.`);
       },
     });
   }
@@ -798,9 +891,12 @@ export class FilteringComponent implements OnInit {
   }
 
   deleteRule(id: number): void {
-    this.api.deleteFilterRule(id).subscribe(() => {
-      this.toast.show('Filter rule removed');
-      this.load();
+    this.api.deleteFilterRule(id).subscribe({
+      next: () => {
+        this.toast.show('Filter rule removed');
+        this.load();
+      },
+      error: (err) => this.toast.error(err?.error?.error || 'Could not remove filter rule.'),
     });
   }
 
@@ -816,9 +912,12 @@ export class FilteringComponent implements OnInit {
   }
 
   deleteRewrite(id: number): void {
-    this.api.deleteDNSRewrite(id).subscribe(() => {
-      this.toast.show('DNS rewrite removed');
-      this.load();
+    this.api.deleteDNSRewrite(id).subscribe({
+      next: () => {
+        this.toast.show('DNS rewrite removed');
+        this.load();
+      },
+      error: (err) => this.toast.error(err?.error?.error || 'Could not remove DNS rewrite.'),
     });
   }
 }
