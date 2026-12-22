@@ -1,0 +1,61 @@
+services:
+  vortex-primary:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: vortex-dns/vortex:latest
+    container_name: vortex-primary
+    restart: unless-stopped
+    environment:
+      VORTEX_NODE_ID: "vortex-primary-1"
+      VORTEX_NODE_NAME: "Primary DNS"
+      VORTEX_DNS_LISTEN_UDP: ":53"
+      VORTEX_DNS_LISTEN_TCP: ":53"
+      VORTEX_STORAGE_DSN: "/var/lib/vortex/vortex.db"
+      VORTEX_API_LISTEN: ":8080"
+      VORTEX_API_ADMIN_USER: "admin"
+      VORTEX_API_ADMIN_PASSWORD: "vortex-change-me"
+      VORTEX_CLUSTER_ENABLED: "true"
+      VORTEX_CLUSTER_ROLE: "primary"
+      VORTEX_CLUSTER_SECRET: "replace-with-strong-hmac-secret"
+      VORTEX_CLUSTER_ADVERTISE_URL: "http://vortex-primary:8080"
+    ports:
+      - "53:53/udp"
+      - "53:53/tcp"
+      - "8080:8080/tcp"
+    volumes:
+      - vortex-primary-data:/var/lib/vortex
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/vortex", "version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  vortex-replica:
+    image: vortex-dns/vortex:latest
+    container_name: vortex-replica
+    restart: unless-stopped
+    depends_on:
+      - vortex-primary
+    environment:
+      VORTEX_NODE_ID: "vortex-replica-1"
+      VORTEX_NODE_NAME: "Replica DNS 1"
+      VORTEX_DNS_LISTEN_UDP: ":53"
+      VORTEX_DNS_LISTEN_TCP: ":53"
+      VORTEX_STORAGE_DSN: "/var/lib/vortex/vortex.db"
+      VORTEX_API_LISTEN: ":8080"
+      VORTEX_CLUSTER_ENABLED: "true"
+      VORTEX_CLUSTER_ROLE: "replica"
+      VORTEX_CLUSTER_SECRET: "replace-with-strong-hmac-secret"
+      VORTEX_CLUSTER_PRIMARY_URL: "http://vortex-primary:8080"
+      VORTEX_CLUSTER_ADVERTISE_URL: "http://vortex-replica:8080"
+    ports:
+      - "5354:53/udp"
+      - "5354:53/tcp"
+      - "8081:8080/tcp"
+    volumes:
+      - vortex-replica-data:/var/lib/vortex
+
+volumes:
+  vortex-primary-data:
+  vortex-replica-data:
