@@ -2258,15 +2258,15 @@ EOF
 name="vortex"
 rcvar="vortex_enable"
 pidfile="/var/run/vortex.pid"
+child_pidfile="/var/run/vortex-child.pid"
 command="/usr/sbin/daemon"
-procname="${BIN_PATH}"
-command_args="-f -P \${pidfile} -r -u ${FREEBSD_RUN_USER} -o ${LOG_DIR}/vortex.log ${BIN_PATH} serve -c ${CONF_DIR}/vortex.yaml"
+command_args="-f -P \${pidfile} -p \${child_pidfile} -r -u ${FREEBSD_RUN_USER} -o ${LOG_DIR}/vortex.log ${BIN_PATH} serve -c ${CONF_DIR}/vortex.yaml"
 extra_commands="reload"
 reload_cmd="vortex_reload"
 
 vortex_reload() {
-	if [ -f "\${pidfile}" ]; then
-		kill -HUP "\$(cat "\${pidfile}")"
+	if [ -f "\${child_pidfile}" ]; then
+		kill -HUP "\$(cat "\${child_pidfile}")"
 	fi
 }
 
