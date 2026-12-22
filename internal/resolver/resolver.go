@@ -50,6 +50,7 @@ type RecursiveStats struct {
 // delegation/glue caching, decaying-EWMA NS speed ranking, granular throttling, and DNSSEC validation.
 type Resolver struct {
 	cfg          atomic.Pointer[config.ResolverConfig]
+	upstreamPtr  atomic.Pointer[UpstreamSet]
 	mu           sync.RWMutex
 	upstreamSet  *UpstreamSet
 	bootstrap    *BootstrapResolver
@@ -219,6 +220,7 @@ func (r *Resolver) UpdateConfig(cfg config.ResolverConfig) error {
 		return err
 	}
 	r.cfg.Store(&cfg)
+	r.upstreamPtr.Store(set)
 	r.mu.Lock()
 	oldSet := r.upstreamSet
 	r.outbound = outbound
@@ -226,12 +228,122 @@ func (r *Resolver) UpdateConfig(cfg config.ResolverConfig) error {
 	r.upstreamSet = set
 	r.mu.Unlock()
 	if oldSet != nil {
-		for _, u := range oldSet.all {
-			u.Close()
-		}
+		// Defer closing old pooled connections slightly so any in-flight queries complete cleanly.
+		go func(prev *UpstreamSet) {
+			time.Sleep(5 * time.Second)
+			for _, u := range prev.all {
+				u.Close()
+			}
+		}(oldSet)
 	}
 	r.clientMgr.Invalidate()
 	return nil
+}
+
+// UpstreamTestResult reports the outcome of testing a candidate upstream address before saving.
+type UpstreamTestResult struct {
+	OK         bool     `json:"ok"`
+	Address    string   `json:"address"`
+	Protocol   string   `json:"protocol"`
+	LatencyMs  float64  `json:"latency_ms"`
+	ResolvedIP string   `json:"resolved_ip,omitempty"`
+	Domains    []string `json:"domains,omitempty"`
+	Error      string   `json:"error,omitempty"`
+}
+
+// TestUpstream validates rawAddr and sends a real test DNS query (example.com A) with a 5s timeout.
+func (r *Resolver) TestUpstream(ctx context.Context, rawAddr string) UpstreamTestResult {
+	parsed, err := ParseUpstreamAddress(rawAddr)
+	if err != nil {
+		return UpstreamTestResult{OK: false, Address: rawAddr, Error: err.Error()}
+	}
+	if parsed.IsDefaultRef {
+		return UpstreamTestResult{
+			OK:       true,
+			Address:  rawAddr,
+			Protocol: "default",
+			Domains:  parsed.Domains,
+		}
+	}
+
+	testCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	boot := r.BootstrapResolver()
+	up, err := NewUpstreamWithBootstrap(config.UpstreamConfig{
+		Name:        "test",
+		Address:     parsed.Address,
+		BootstrapIP: parsed.BootstrapIP,
+	}, 4*time.Second, boot)
+	if err != nil {
+		return UpstreamTestResult{OK: false, Address: rawAddr, Protocol: parsed.Protocol, Domains: parsed.Domains, Error: err.Error()}
+	}
+	defer up.Close()
+
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	q.RecursionDesired = true
+	q.SetEdns0(1232, false)
+
+	resp, rtt, err := up.Exchange(testCtx, q)
+	if err != nil {
+		return UpstreamTestResult{
+			OK:        false,
+			Address:   rawAddr,
+			Protocol:  parsed.Protocol,
+			LatencyMs: float64(rtt.Microseconds()) / 1000.0,
+			Domains:   parsed.Domains,
+			Error:     netutil.FriendlyError(err),
+		}
+	}
+	if resp == nil || resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
+		rc := "empty response"
+		if resp != nil {
+			rc = "upstream returned " + dns.RcodeToString[resp.Rcode]
+		}
+		return UpstreamTestResult{
+			OK:        false,
+			Address:   rawAddr,
+			Protocol:  parsed.Protocol,
+			LatencyMs: float64(rtt.Microseconds()) / 1000.0,
+			Domains:   parsed.Domains,
+			Error:     rc,
+		}
+	}
+	resolvedIP := ""
+	for _, rr := range resp.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			resolvedIP = a.A.String()
+			break
+		}
+	}
+	return UpstreamTestResult{
+		OK:         true,
+		Address:    rawAddr,
+		Protocol:   parsed.Protocol,
+		LatencyMs:  float64(rtt.Microseconds()) / 1000.0,
+		ResolvedIP: resolvedIP,
+		Domains:    parsed.Domains,
+	}
+}
+
+// ProbeAllNow runs a one-shot concurrent health check across all configured upstreams (bounded 3s timeout).
+func (r *Resolver) ProbeAllNow(ctx context.Context) {
+	set := r.upstreamPtr.Load()
+	if set == nil {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, u := range set.all {
+		wg.Add(1)
+		go func(up *Upstream) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			up.HealthCheck(cctx)
+		}(u)
+	}
+	wg.Wait()
 }
 
 // StartHealthChecks runs periodic upstream probes in the background.
@@ -352,10 +464,8 @@ func (r *Resolver) resolveUncoalesced(ctx context.Context, req *dns.Msg, opts Re
 		attachECS(outReq, opts.ClientIP, cfg.ECSIPv4Prefix, cfg.ECSIPv6Prefix)
 	}
 
-	r.mu.RLock()
-	globalSet := r.upstreamSet
-	boot := r.bootstrap
-	r.mu.RUnlock()
+	globalSet := r.upstreamPtr.Load()
+	boot := r.BootstrapResolver()
 
 	var (
 		resp      *dns.Msg
@@ -377,7 +487,7 @@ func (r *Resolver) resolveUncoalesced(ctx context.Context, req *dns.Msg, opts Re
 
 	// 2. Per-client conditional domain match (highest priority).
 	if clientSet != nil && !clientSet.conditional.isEmpty() {
-		if route, _, ok := clientSet.conditional.Match(q.Name); ok {
+		if route, _, ok := clientSet.conditional.Match(q.Name); ok && !route.useDefault {
 			resp, upName, err = r.forwardConditional(ctx, outReq, route)
 			if err == nil || !route.fallback {
 				handled = true
@@ -392,8 +502,9 @@ func (r *Resolver) resolveUncoalesced(ctx context.Context, req *dns.Msg, opts Re
 	}
 
 	// 4. Global conditional domain routes (active in both forward and recursive modes).
+	// A "[/example.com/]#" rule sets route.useDefault=true to route back to the default upstreams.
 	if !handled && globalSet != nil && !globalSet.conditional.isEmpty() {
-		if route, _, ok := globalSet.conditional.Match(q.Name); ok {
+		if route, _, ok := globalSet.conditional.Match(q.Name); ok && !route.useDefault {
 			resp, upName, err = r.forwardConditional(ctx, outReq, route)
 			if err == nil || !route.fallback {
 				handled = true

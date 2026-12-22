@@ -139,9 +139,32 @@ const openAPISpec = `{
       "put": { "summary": "Update client policy (invalidates lazy per-client upstream pool)", "responses": { "200": { "description": "Updated" } } },
       "delete": { "summary": "Delete client policy", "responses": { "204": { "description": "Deleted" } } }
     },
+    "/filter/services/{id}": {
+      "put": { "summary": "Idempotently block or unblock a single service via incremental overlay", "responses": { "200": { "description": "Updated services state" } } }
+    },
+    "/upstreams": {
+      "get": { "summary": "List configured primary upstreams, fallbacks, bootstrap DNS, and live health/won/error metrics", "responses": { "200": { "description": "Upstreams state" } } },
+      "post": { "summary": "Add a custom upstream server (UDP, TCP, DoT, DoH, H3, DoQ, sdns:// stamp, or [/domain/]addr)", "responses": { "201": { "description": "Created" } } }
+    },
+    "/upstreams/{id}": {
+      "patch": { "summary": "Enable, disable, rename, or update an upstream server", "responses": { "200": { "description": "Updated" } } },
+      "delete": { "summary": "Delete an upstream server (refuses last enabled default unless fallback exists)", "responses": { "200": { "description": "Deleted" } } }
+    },
+    "/upstreams/test": {
+      "post": { "summary": "Test an upstream address with a live example.com A query", "responses": { "200": { "description": "Test result" } } }
+    },
+    "/upstreams/bootstrap": {
+      "put": { "summary": "Update plain-IP bootstrap DNS servers", "responses": { "200": { "description": "Updated" } } }
+    },
+    "/upstreams/fallback": {
+      "put": { "summary": "Update fallback upstream servers", "responses": { "200": { "description": "Updated" } } }
+    },
+    "/upstreams/bulk": {
+      "put": { "summary": "Bulk replace upstream servers from AdGuard-style newline list", "responses": { "200": { "description": "Updated" } } }
+    },
     "/config": {
       "get": { "summary": "Get redacted runtime configuration", "responses": { "200": { "description": "Config" } } },
-      "put": { "summary": "Hot-reload resolver, authority (including DNSSEC NSEC/NSEC3 proof mode), filter, and security configuration", "responses": { "200": { "description": "Updated config" } } }
+      "put": { "summary": "Hot-reload network.ipv6, resolver, authority, filter, and security configuration", "responses": { "200": { "description": "Updated config" } } }
     },
     "/cluster/nodes": {
       "get": { "summary": "Get cluster status and member nodes", "responses": { "200": { "description": "Cluster status" } } }

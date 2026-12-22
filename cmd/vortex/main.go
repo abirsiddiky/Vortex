@@ -162,6 +162,7 @@ func newServeCmd(cfgPath *string) *cobra.Command {
 				StaleMaxAge:               cfg.Cache.StaleMaxAge,
 			})
 
+			api.LoadPersistedUpstreams(ctx, st, cfg)
 			res, err := resolver.New(cfg.Resolver, logger.With("component", "resolver"))
 			if err != nil {
 				return fmt.Errorf("init resolver: %w", err)

@@ -16,6 +16,8 @@ import {
   RefreshSummary,
   TimeSeriesBucket,
   UpstreamStats,
+  UpstreamTestResult,
+  UpstreamsState,
   Zone,
 } from '../models/vortex.models';
 
@@ -36,6 +38,30 @@ export class ApiService {
 
   getUpstreams() {
     return this.http.get<UpstreamStats[]>(`${this.base}/stats/upstreams`);
+  }
+  listUpstreamsState() {
+    return this.http.get<UpstreamsState>(`${this.base}/upstreams`);
+  }
+  createUpstream(payload: { name: string; address: string; enabled?: boolean; bootstrap_ip?: string }) {
+    return this.http.post<{ upstream: UpstreamStats; state: UpstreamsState }>(`${this.base}/upstreams`, payload);
+  }
+  patchUpstream(id: string, patch: { name?: string; address?: string; enabled?: boolean; bootstrap_ip?: string }) {
+    return this.http.patch<UpstreamsState>(`${this.base}/upstreams/${encodeURIComponent(id)}`, patch);
+  }
+  deleteUpstream(id: string) {
+    return this.http.delete<UpstreamsState>(`${this.base}/upstreams/${encodeURIComponent(id)}`);
+  }
+  testUpstream(address: string) {
+    return this.http.post<UpstreamTestResult>(`${this.base}/upstreams/test`, { address });
+  }
+  setBootstrapDNS(servers: string[]) {
+    return this.http.put<UpstreamsState>(`${this.base}/upstreams/bootstrap`, { servers });
+  }
+  setFallbackUpstreams(lines: string[]) {
+    return this.http.put<UpstreamsState>(`${this.base}/upstreams/fallback`, { lines });
+  }
+  bulkSetUpstreams(lines: string[]) {
+    return this.http.put<UpstreamsState>(`${this.base}/upstreams/bulk`, { lines });
   }
 
   flushCache(domain = '') {

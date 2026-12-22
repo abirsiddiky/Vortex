@@ -17,8 +17,9 @@ type priorityTier struct {
 }
 
 type conditionalRoute struct {
-	tiers    []priorityTier
-	fallback bool
+	tiers      []priorityTier
+	fallback   bool
+	useDefault bool // true for AdGuard "[/example.com/]#" default-upstream override
 }
 
 // conditionalTable maps normalized lowercased domain suffixes (no trailing dot, "" for unqualified)
@@ -34,6 +35,11 @@ func newConditionalTable() *conditionalTable {
 
 func (t *conditionalTable) isEmpty() bool {
 	return t == nil || len(t.routes) == 0
+}
+
+func (t *conditionalTable) addDefaultOverride(domain string) {
+	key := normalizeDomainKey(domain)
+	t.routes[key] = &conditionalRoute{useDefault: true}
 }
 
 func (t *conditionalTable) add(domain string, prio int, fallback bool, ups []*Upstream) {
@@ -173,16 +179,30 @@ func buildUpstreamSet(
 		conditional: newConditionalTable(),
 	}
 
-	// 1. Parse primary upstreams (supporting AdGuard-style inline "[/domain/]addr" entries too).
+	// 1. Parse primary upstreams (supporting AdGuard-style inline "[/domain/]addr" and "[/domain/]#" entries).
 	for _, uc := range upstreams {
+		if !uc.IsEnabled() {
+			continue
+		}
 		domains, addr, isCond, err := ParseInlineConditional(uc.Address)
 		if err != nil {
 			return nil, err
 		}
+		if len(uc.Domains) > 0 {
+			domains = append(domains, uc.Domains...)
+			isCond = true
+		}
+		if isCond && addr == "#" {
+			for _, d := range domains {
+				set.conditional.addDefaultOverride(d)
+			}
+			continue
+		}
 		resolvedCfg := uc
 		resolvedCfg.Address = addr
+		resolvedCfg.Domains = domains
 		if resolvedCfg.Name == "" {
-			resolvedCfg.Name = addr
+			resolvedCfg.Name = uc.Address
 		}
 		up, err := NewUpstreamWithBootstrap(resolvedCfg, timeout, boot)
 		if err != nil {
@@ -223,6 +243,9 @@ func buildUpstreamSet(
 
 	// 3. Parse fallback upstreams.
 	for _, uc := range fallbacks {
+		if !uc.IsEnabled() {
+			continue
+		}
 		up, err := NewUpstreamWithBootstrap(uc, timeout, boot)
 		if err != nil {
 			return nil, fmt.Errorf("fallback upstream %s: %w", uc.Address, err)

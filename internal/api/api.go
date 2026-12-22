@@ -160,6 +160,16 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/clients/{id}", s.requireAdmin(s.handleUpdateClient))
 	mux.HandleFunc("DELETE /api/v1/clients/{id}", s.requireAdmin(s.handleDeleteClient))
 
+	// Upstreams management (CRUD, live test, bootstrap, fallback, bulk edit)
+	mux.HandleFunc("GET /api/v1/upstreams", s.requireAuth(s.handleListUpstreams))
+	mux.HandleFunc("POST /api/v1/upstreams", s.requireAdmin(s.handleCreateUpstream))
+	mux.HandleFunc("POST /api/v1/upstreams/test", s.requireAdmin(s.handleTestUpstream))
+	mux.HandleFunc("PUT /api/v1/upstreams/bootstrap", s.requireAdmin(s.handleSetBootstrapUpstreams))
+	mux.HandleFunc("PUT /api/v1/upstreams/fallback", s.requireAdmin(s.handleSetFallbackUpstreams))
+	mux.HandleFunc("PUT /api/v1/upstreams/bulk", s.requireAdmin(s.handleBulkUpstreams))
+	mux.HandleFunc("PATCH /api/v1/upstreams/{id}", s.requireAdmin(s.handlePatchUpstream))
+	mux.HandleFunc("DELETE /api/v1/upstreams/{id}", s.requireAdmin(s.handleDeleteUpstream))
+
 	// Config, Tokens, Users
 	mux.HandleFunc("GET /api/v1/config", s.requireAuth(s.handleGetConfig))
 	mux.HandleFunc("PUT /api/v1/config", s.requireAdmin(s.handleUpdateConfig))

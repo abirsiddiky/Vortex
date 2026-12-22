@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,31 +17,36 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/vortex-dns/vortex/internal/config"
 	"github.com/vortex-dns/vortex/internal/netutil"
 )
 
 // UpstreamStats holds runtime health and performance metrics for a single upstream.
 type UpstreamStats struct {
-	Name      string  `json:"name"`
-	Address   string  `json:"address"`
-	Protocol  string  `json:"protocol"`
-	Healthy   bool    `json:"healthy"`
-	AvgRTTMs  float64 `json:"avg_rtt_ms"`
-	Queries   uint64  `json:"queries"`
-	Won       uint64  `json:"won"`
-	Cancelled uint64  `json:"cancelled"`
-	Errors    uint64  `json:"errors"`
-	LastError string  `json:"last_error,omitempty"`
-	LastCheck string  `json:"last_check,omitempty"`
+	ID        string   `json:"id,omitempty"`
+	Name      string   `json:"name"`
+	Address   string   `json:"address"`
+	Protocol  string   `json:"protocol"`
+	Domains   []string `json:"domains,omitempty"`
+	Healthy   bool     `json:"healthy"`
+	AvgRTTMs  float64  `json:"avg_rtt_ms"`
+	Queries   uint64   `json:"queries"`
+	Won       uint64   `json:"won"`
+	Cancelled uint64   `json:"cancelled"`
+	Errors    uint64   `json:"errors"`
+	LastError string   `json:"last_error,omitempty"`
+	LastCheck string   `json:"last_check,omitempty"`
 }
 
 // Upstream represents a single configured upstream DNS server supporting
-// UDP, TCP, DoT (tls://), DoH (https://), and DoQ (quic://).
+// UDP, TCP, DoT (tls://), DoH (https://), DoH3 (h3://), DoQ (quic://), and sdns:// stamps.
 type Upstream struct {
+	id             string
 	name           string
 	rawAddr        string
-	proto          string // "udp", "tcp", "dot", "doh", "doq"
+	domains        []string
+	proto          string // "udp", "tcp", "dot", "doh", "h3", "doq"
 	dialAddr       string // static host:port (or bootstrap IP:port)
 	dialHost       string // hostname or static IP
 	dialPort       string
@@ -52,6 +56,7 @@ type Upstream struct {
 	dohURL         string
 	timeout        time.Duration
 	httpClient     *http.Client
+	h3Transport    *http3.Transport
 	udpClient      *dns.Client
 	tcpClient      *dns.Client
 	dotClient      *dns.Client
@@ -81,19 +86,18 @@ func NewUpstream(cfg config.UpstreamConfig, timeout time.Duration) (*Upstream, e
 	return NewUpstreamWithBootstrap(cfg, timeout, nil)
 }
 
-// NewUpstreamWithBootstrap parses an upstream address and wires an optional dynamic BootstrapResolver
-// for hostname-addressed UDP/TCP/DoT/DoH/DoQ upstreams when cfg.BootstrapIP is not set.
+// NewUpstreamWithBootstrap parses an upstream address (including plain IPs, udp/tcp/tls/https/h3/quic,
+// and sdns:// stamps) and wires an optional dynamic BootstrapResolver.
 func NewUpstreamWithBootstrap(cfg config.UpstreamConfig, timeout time.Duration, boot *BootstrapResolver) (*Upstream, error) {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	raw := strings.TrimSpace(cfg.Address)
-	if !strings.Contains(raw, "://") {
-		raw = "udp://" + raw
-	}
-	u, err := url.Parse(raw)
+	parsed, err := ParseUpstreamAddress(cfg.Address)
 	if err != nil {
-		return nil, fmt.Errorf("parse upstream %q: %w", cfg.Address, err)
+		return nil, err
+	}
+	if parsed.IsDefaultRef {
+		return nil, fmt.Errorf("default reference '#' cannot be instantiated directly as an upstream")
 	}
 
 	name := cfg.Name
@@ -101,52 +105,46 @@ func NewUpstreamWithBootstrap(cfg config.UpstreamConfig, timeout time.Duration, 
 		name = cfg.Address
 	}
 
+	domains := append([]string(nil), parsed.Domains...)
+	if len(cfg.Domains) > 0 && len(domains) == 0 {
+		domains = append([]string(nil), cfg.Domains...)
+	}
+
 	up := &Upstream{
+		id:        cfg.ID,
 		name:      name,
 		rawAddr:   cfg.Address,
+		domains:   domains,
+		proto:     parsed.Protocol,
 		timeout:   timeout,
 		bootstrap: boot,
 	}
 	up.healthy.Store(true)
 	up.ewmaMicros.Store(int64(25 * time.Millisecond / time.Microsecond)) // initial 25ms prior
 
-	host := u.Hostname()
-	port := u.Port()
+	host := parsed.Host
+	port := parsed.Port
 	dialHost := host
 	if cfg.BootstrapIP != "" {
 		dialHost = cfg.BootstrapIP
+	} else if parsed.BootstrapIP != "" {
+		dialHost = parsed.BootstrapIP
 	}
 	up.serverName = host
 	up.dialHost = dialHost
+	up.dialPort = port
+	up.dialAddr = net.JoinHostPort(dialHost, port)
 	up.needsBootstrap = net.ParseIP(dialHost) == nil
 
-	switch strings.ToLower(u.Scheme) {
+	switch parsed.Protocol {
 	case "udp":
-		if port == "" {
-			port = "53"
-		}
-		up.proto = "udp"
-		up.dialPort = port
-		up.dialAddr = net.JoinHostPort(dialHost, port)
 		up.udpClient = &dns.Client{Net: "udp", Timeout: timeout, UDPSize: 1232}
 		up.tcpClient = &dns.Client{Net: "tcp", Timeout: timeout}
 
 	case "tcp":
-		if port == "" {
-			port = "53"
-		}
-		up.proto = "tcp"
-		up.dialPort = port
-		up.dialAddr = net.JoinHostPort(dialHost, port)
 		up.tcpClient = &dns.Client{Net: "tcp", Timeout: timeout}
 
-	case "tls", "dot":
-		if port == "" {
-			port = "853"
-		}
-		up.proto = "dot"
-		up.dialPort = port
-		up.dialAddr = net.JoinHostPort(dialHost, port)
+	case "dot":
 		up.dotClient = &dns.Client{
 			Net:     "tcp-tls",
 			Timeout: timeout,
@@ -156,14 +154,8 @@ func NewUpstreamWithBootstrap(cfg config.UpstreamConfig, timeout time.Duration, 
 			},
 		}
 
-	case "https", "doh":
-		if port == "" {
-			port = "443"
-		}
-		up.proto = "doh"
-		up.dohURL = raw
-		up.dialPort = port
-		up.dialAddr = net.JoinHostPort(dialHost, port)
+	case "doh":
+		up.dohURL = parsed.Address
 		tlsCfg := &tls.Config{
 			ServerName: up.serverName,
 			MinVersion: tls.VersionTLS12,
@@ -211,16 +203,34 @@ func NewUpstreamWithBootstrap(cfg config.UpstreamConfig, timeout time.Duration, 
 		}
 		up.httpClient = &http.Client{Transport: tr, Timeout: timeout}
 
-	case "quic", "doq":
-		if port == "" {
-			port = "853"
+	case "h3":
+		up.dohURL = "https://" + strings.TrimPrefix(parsed.Address, "h3://")
+		h3tr := &http3.Transport{
+			TLSClientConfig: &tls.Config{
+				ServerName: up.serverName,
+				MinVersion: tls.VersionTLS13,
+			},
+			QUICConfig: &quic.Config{
+				HandshakeIdleTimeout: timeout,
+				MaxIdleTimeout:       60 * time.Second,
+				KeepAlivePeriod:      20 * time.Second,
+			},
+			Dial: func(ctx context.Context, _ string, tlsCfg *tls.Config, qcfg *quic.Config) (quic.EarlyConnection, error) {
+				target, derr := up.resolveDialAddr(ctx)
+				if derr != nil {
+					return nil, derr
+				}
+				return quic.DialAddrEarly(ctx, target, tlsCfg, qcfg)
+			},
 		}
-		up.proto = "doq"
-		up.dialPort = port
-		up.dialAddr = net.JoinHostPort(dialHost, port)
+		up.h3Transport = h3tr
+		up.httpClient = &http.Client{Transport: h3tr, Timeout: timeout}
+
+	case "doq":
+		// Pooled QUIC connection dialed lazily on first query.
 
 	default:
-		return nil, fmt.Errorf("unsupported upstream scheme %q", u.Scheme)
+		return nil, fmt.Errorf("unsupported upstream protocol %q", parsed.Protocol)
 	}
 
 	return up, nil
@@ -311,7 +321,7 @@ func (u *Upstream) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, time.D
 			r, _, e := u.dotClient.ExchangeContext(ctx, req, target)
 			return r, e
 		})
-	case "doh":
+	case "doh", "h3":
 		resp, err = u.exchangeDoH(ctx, req)
 	case "doq":
 		resp, err = u.exchangeDoQ(ctx, req)
@@ -392,8 +402,11 @@ func (u *Upstream) exchangeDoH(ctx context.Context, req *dns.Msg) (*dns.Msg, err
 	return resp, nil
 }
 
-// Close releases pooled upstream transport resources (such as DoQ QUIC connections and idle HTTP sockets).
+// Close releases pooled upstream transport resources (such as DoQ QUIC connections, HTTP/3, and idle HTTP sockets).
 func (u *Upstream) Close() {
+	if u.h3Transport != nil {
+		_ = u.h3Transport.Close()
+	}
 	if u.httpClient != nil {
 		u.httpClient.CloseIdleConnections()
 	}
@@ -603,9 +616,11 @@ func (u *Upstream) Stats() UpstreamStats {
 	}
 	u.mu.RUnlock()
 	return UpstreamStats{
+		ID:        u.id,
 		Name:      u.name,
 		Address:   u.rawAddr,
 		Protocol:  u.proto,
+		Domains:   append([]string(nil), u.domains...),
 		Healthy:   u.healthy.Load(),
 		AvgRTTMs:  float64(u.ewmaMicros.Load()) / 1000.0,
 		Queries:   u.queries.Load(),

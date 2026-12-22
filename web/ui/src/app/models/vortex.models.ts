@@ -70,9 +70,14 @@ export interface CacheStats {
 }
 
 export interface UpstreamStats {
+  id?: string;
   name: string;
   address: string;
   protocol: string;
+  enabled?: boolean;
+  domains?: string[];
+  bootstrap_ip?: string;
+  priority?: number;
   healthy: boolean;
   avg_rtt_ms: number;
   queries: number;
@@ -81,6 +86,24 @@ export interface UpstreamStats {
   errors: number;
   last_error?: string;
   last_check?: string;
+}
+
+export interface UpstreamsState {
+  upstreams: UpstreamStats[];
+  fallbacks: UpstreamStats[];
+  bootstrap_dns: string[];
+  mode: string;
+  strategy: string;
+}
+
+export interface UpstreamTestResult {
+  ok: boolean;
+  address: string;
+  protocol: string;
+  latency_ms: number;
+  resolved_ip?: string;
+  domains?: string[];
+  error?: string;
 }
 
 export interface DashboardPayload {

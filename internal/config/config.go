@@ -149,10 +149,19 @@ type CacheConfig struct {
 }
 
 type UpstreamConfig struct {
-	Address     string `yaml:"address" json:"address"`
-	Name        string `yaml:"name" json:"name"`
-	BootstrapIP string `yaml:"bootstrap_ip" json:"bootstrap_ip"`
-	Priority    int    `yaml:"priority,omitempty" json:"priority,omitempty"`
+	ID          string   `yaml:"id,omitempty" json:"id,omitempty"`
+	Address     string   `yaml:"address" json:"address"`
+	Name        string   `yaml:"name" json:"name"`
+	Protocol    string   `yaml:"protocol,omitempty" json:"protocol,omitempty"`
+	Enabled     *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Domains     []string `yaml:"domains,omitempty" json:"domains,omitempty"`
+	BootstrapIP string   `yaml:"bootstrap_ip,omitempty" json:"bootstrap_ip,omitempty"`
+	Priority    int      `yaml:"priority,omitempty" json:"priority,omitempty"`
+}
+
+// IsEnabled returns true when Enabled is nil (default enabled) or explicitly true.
+func (u UpstreamConfig) IsEnabled() bool {
+	return u.Enabled == nil || *u.Enabled
 }
 
 // ConditionalUpstreamConfig routes matching domain suffixes to dedicated upstream servers.
