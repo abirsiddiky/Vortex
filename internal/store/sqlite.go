@@ -41,10 +41,10 @@ func OpenSQLite(dsn string, maxOpenConns int) (*SQLiteStore, error) {
 	db.SetMaxIdleConns(maxOpenConns)
 
 	pragmas := []string{
+		"PRAGMA busy_timeout=5000;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
 		"PRAGMA temp_store=MEMORY;",
 	}
 	for _, p := range pragmas {

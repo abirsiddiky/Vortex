@@ -2061,6 +2061,9 @@ create_admin_user_in_db() {
 		log_info "[dry-run] create admin user ${ADMIN_USER} via --password-stdin"
 		return 0
 	fi
+	if svc_is_active "vortex"; then
+		svc_stop "vortex"
+	fi
 	printf '%s\n' "$ADMIN_PASS" | "$BIN_PATH" user add -c "${CONF_DIR}/vortex.yaml" --username "$ADMIN_USER" --role admin --password-stdin >/dev/null
 	chown -R vortex:vortex "$DATA_DIR"
 	log_ok "Created admin account '${ADMIN_USER}'"
@@ -2115,6 +2118,13 @@ configure_freebsd_portacl() {
 		log_info "[dry-run] configure FreeBSD mac_portacl for uid vortex"
 		return 0
 	fi
+	_res_high=$(sysctl -n net.inet.ip.portrange.reservedhigh 2>/dev/null || printf '1023')
+	if [ "$_res_high" != "0" ]; then
+		log_warn "FreeBSD net.inet.ip.portrange.reservedhigh=${_res_high} blocks non-root binds to port 53 even with mac_portacl; leaving reservedhigh untouched and falling back to running Vortex as root."
+		FREEBSD_RUN_USER="root"
+		return 0
+	fi
+
 	_vuid=$(id -u vortex)
 	_loaded=0
 	if kldstat -n mac_portacl >/dev/null 2>&1; then
@@ -2136,11 +2146,11 @@ configure_freebsd_portacl() {
 
 	_rule="uid:${_vuid}:tcp:53,uid:${_vuid}:udp:53,uid:${_vuid}:tcp:853,uid:${_vuid}:udp:853"
 	_cur_rules=$(sysctl -n security.mac.portacl.rules 2>/dev/null || true)
-	if [ -n "$_cur_rules" ]; then
-		_new_rules="${_cur_rules},${_rule}"
-	else
-		_new_rules="$_rule"
-	fi
+	case ",${_cur_rules}," in
+		*",uid:${_vuid}:udp:53,"*) _new_rules="$_cur_rules" ;;
+		",,") _new_rules="$_rule" ;;
+		*) _new_rules="${_cur_rules},${_rule}" ;;
+	esac
 	sysctl security.mac.portacl.enabled=1 >/dev/null 2>&1 || true
 	sysctl "security.mac.portacl.rules=${_new_rules}" >/dev/null 2>&1 || {
 		log_warn "Could not set security.mac.portacl.rules; falling back to root."
@@ -2148,8 +2158,13 @@ configure_freebsd_portacl() {
 		return 0
 	}
 	backup_file /etc/sysctl.conf
-	printf 'security.mac.portacl.enabled=1 # vortex-managed\n' >>/etc/sysctl.conf
-	printf 'security.mac.portacl.rules=%s # vortex-managed\n' "$_new_rules" >>/etc/sysctl.conf
+	_stmp=$(make_temp_file)
+	if [ -f /etc/sysctl.conf ]; then
+		grep -v '# vortex-managed$' /etc/sysctl.conf >"$_stmp" || true
+	fi
+	printf 'security.mac.portacl.enabled=1 # vortex-managed\n' >>"$_stmp"
+	printf 'security.mac.portacl.rules=%s # vortex-managed\n' "$_new_rules" >>"$_stmp"
+	mv "$_stmp" /etc/sysctl.conf
 	manifest_add "MAC_PORTACL_SYSCTL" "vortex-managed"
 	log_ok "Configured FreeBSD mac_portacl for non-root user vortex (uid ${_vuid})"
 }
