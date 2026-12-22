@@ -63,9 +63,15 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + d.Duration.String() + `"`), nil
 }
 
+// NetworkConfig controls outbound transport and IPv6 reachability behavior.
+type NetworkConfig struct {
+	IPv6 string `yaml:"ipv6" json:"ipv6"` // "auto" (default), "prefer-ipv4", or "disable"
+}
+
 // Config is the root configuration for Vortex DNS Server.
 type Config struct {
 	Node      NodeConfig      `yaml:"node" json:"node"`
+	Network   NetworkConfig   `yaml:"network" json:"network"`
 	DNS       DNSConfig       `yaml:"dns" json:"dns"`
 	Storage   StorageConfig   `yaml:"storage" json:"storage"`
 	Cache     CacheConfig     `yaml:"cache" json:"cache"`
@@ -288,6 +294,9 @@ func Default() *Config {
 			LogLevel:  "info",
 			LogFormat: "json",
 		},
+		Network: NetworkConfig{
+			IPv6: "auto",
+		},
 		DNS: DNSConfig{
 			ListenUDP:    ":5353",
 			ListenTCP:    ":5353",
@@ -437,6 +446,7 @@ func (c *Config) ApplyEnv() {
 	envStr("VORTEX_NODE_NAME", &c.Node.Name)
 	envStr("VORTEX_LOG_LEVEL", &c.Node.LogLevel)
 	envStr("VORTEX_LOG_FORMAT", &c.Node.LogFormat)
+	envStr("VORTEX_NETWORK_IPV6", &c.Network.IPv6)
 
 	envStr("VORTEX_DNS_LISTEN_UDP", &c.DNS.ListenUDP)
 	envStr("VORTEX_DNS_LISTEN_TCP", &c.DNS.ListenTCP)
@@ -510,6 +520,14 @@ func (c *Config) Validate() error {
 	case "json", "text":
 	default:
 		return fmt.Errorf("invalid node.log_format %q", c.Node.LogFormat)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Network.IPv6)) {
+	case "", "auto", "prefer-ipv4", "disable":
+		if strings.TrimSpace(c.Network.IPv6) == "" {
+			c.Network.IPv6 = "auto"
+		}
+	default:
+		return fmt.Errorf("invalid network.ipv6 %q (want auto, prefer-ipv4, or disable)", c.Network.IPv6)
 	}
 	if c.DNS.ListenUDP == "" && c.DNS.ListenTCP == "" && !c.DNS.DoT.Enabled && !c.DNS.DoH.Enabled && !c.DNS.DoQ.Enabled {
 		return errors.New("at least one DNS listener must be configured")

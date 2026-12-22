@@ -16,6 +16,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/vortex-dns/vortex/internal/config"
+	"github.com/vortex-dns/vortex/internal/netutil"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -52,6 +53,7 @@ type Resolver struct {
 	mu           sync.RWMutex
 	upstreamSet  *UpstreamSet
 	bootstrap    *BootstrapResolver
+	outbound     *netutil.OutboundDialer
 	clientMgr    *clientUpstreamManager
 	rootHints    []string
 	trustAnchors map[string][]*dns.DS
@@ -71,6 +73,7 @@ func New(cfg config.ResolverConfig, logger *slog.Logger) (*Resolver, error) {
 		logger = slog.Default()
 	}
 	r := &Resolver{
+		outbound:     netutil.NewOutboundDialer(netutil.IPv6Auto),
 		clientMgr:    newClientUpstreamManager(),
 		rootHints:    append([]string(nil), RootHints...),
 		trustAnchors: defaultRootTrustAnchors(),
@@ -170,10 +173,41 @@ func (r *Resolver) BootstrapResolver() *BootstrapResolver {
 	return b
 }
 
+// OutboundDialer returns the shared Happy-Eyeballs outbound dialer used by Vortex.
+func (r *Resolver) OutboundDialer() *netutil.OutboundDialer {
+	r.mu.RLock()
+	d := r.outbound
+	r.mu.RUnlock()
+	return d
+}
+
+// SetOutboundDialer attaches a shared OutboundDialer and wires its host lookup to BootstrapResolver.
+func (r *Resolver) SetOutboundDialer(d *netutil.OutboundDialer) {
+	if d == nil {
+		return
+	}
+	r.mu.Lock()
+	r.outbound = d
+	boot := r.bootstrap
+	r.mu.Unlock()
+	if boot != nil {
+		boot.SetOutboundDialer(d)
+		d.SetLookupFunc(boot.LookupIP)
+	}
+}
+
 // UpdateConfig hot-reloads resolver settings, bootstrap DNS, conditional/fallback upstreams,
 // and invalidates lazy per-client upstream caches.
 func (r *Resolver) UpdateConfig(cfg config.ResolverConfig) error {
+	r.mu.RLock()
+	outbound := r.outbound
+	r.mu.RUnlock()
+	if outbound == nil {
+		outbound = netutil.NewOutboundDialer(netutil.IPv6Auto)
+	}
 	boot := NewBootstrapResolver(cfg.BootstrapDNS, cfg.Timeout.Duration)
+	boot.SetOutboundDialer(outbound)
+	outbound.SetLookupFunc(boot.LookupIP)
 	set, err := buildUpstreamSet(
 		cfg.Upstreams,
 		cfg.FallbackUpstreams,
@@ -187,6 +221,7 @@ func (r *Resolver) UpdateConfig(cfg config.ResolverConfig) error {
 	r.cfg.Store(&cfg)
 	r.mu.Lock()
 	oldSet := r.upstreamSet
+	r.outbound = outbound
 	r.bootstrap = boot
 	r.upstreamSet = set
 	r.mu.Unlock()

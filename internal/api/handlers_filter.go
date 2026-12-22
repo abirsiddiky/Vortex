@@ -122,11 +122,9 @@ func (s *Server) handleRefreshBlocklist(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleRefreshAllBlocklists(w http.ResponseWriter, r *http.Request) {
-	go func() {
-		s.deps.Filter.RefreshAllBlocklists(context.Background())
-		s.updateGauges()
-	}()
-	writeJSON(w, http.StatusAccepted, map[string]string{"status": "refresh_started"})
+	summary := s.deps.Filter.RefreshAllBlocklists(r.Context())
+	s.updateGauges()
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func (s *Server) handleListFilterRules(w http.ResponseWriter, r *http.Request) {

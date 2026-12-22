@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -24,6 +24,7 @@ import (
 	"github.com/vortex-dns/vortex/internal/cluster"
 	"github.com/vortex-dns/vortex/internal/config"
 	"github.com/vortex-dns/vortex/internal/filter"
+	"github.com/vortex-dns/vortex/internal/netutil"
 	"github.com/vortex-dns/vortex/internal/resolver"
 	"github.com/vortex-dns/vortex/internal/security"
 	"github.com/vortex-dns/vortex/internal/server"
@@ -123,10 +124,18 @@ func newServeCmd(cfgPath *string) *cobra.Command {
 			}
 
 			// 2. Core engines
+			ipv6Mode, _ := netutil.ParseIPv6Mode(cfg.Network.IPv6)
+			outboundDialer := netutil.NewOutboundDialer(ipv6Mode)
+
 			guard := security.New(cfg.Security)
 			guard.StartCleanupLoop(ctx)
 
 			flt := filter.New(cfg.Filter, st, logger.With("component", "filter"))
+			flt.SetOutboundDialer(outboundDialer)
+			flt.SetVersion(version)
+			if cfg.Storage.DSN != "" && cfg.Storage.DSN != ":memory:" {
+				flt.SetCacheDir(filepath.Join(filepath.Dir(cfg.Storage.DSN), "lists"))
+			}
 			if err := flt.Reload(ctx); err != nil {
 				logger.Warn("initial filter reload error", "err", err)
 			}
@@ -157,22 +166,8 @@ func newServeCmd(cfgPath *string) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("init resolver: %w", err)
 			}
+			res.SetOutboundDialer(outboundDialer)
 			res.StartHealthChecks(ctx)
-
-			// Wire self-block bypass dialer for remote blocklist downloads via BootstrapResolver.
-			flt.SetBootstrapDialer(func(dctx context.Context, network, addr string) (net.Conn, error) {
-				dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return dialer.DialContext(dctx, network, addr)
-				}
-				if boot := res.BootstrapResolver(); boot != nil {
-					if ips, lerr := boot.LookupIP(dctx, host); lerr == nil && len(ips) > 0 {
-						return dialer.DialContext(dctx, network, net.JoinHostPort(ips[0].String(), port))
-					}
-				}
-				return dialer.DialContext(dctx, network, addr)
-			})
 
 			// Wire external ANAME/ALIAS target resolution from authoritative zones to the resolver.
 			auth.SetANAMEResolver(func(rctx context.Context, target string, qtype uint16, clientIP netip.Addr) ([]dns.RR, uint32, error) {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"regexp"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/vortex-dns/vortex/internal/netutil"
 )
 
 // ErrInvalidListPayload is returned when a remote blocklist returns HTML, XML, binary data, or an empty body.
@@ -417,6 +419,26 @@ func DownloadList(ctx context.Context, rawURL string) (string, error) {
 	return res.Content, nil
 }
 
+// DownloadOptions configures resilient conditional blocklist downloads.
+type DownloadOptions struct {
+	ETag         string
+	LastModified string
+	DialContext  DialContextFunc
+	Outbound     *netutil.OutboundDialer
+	UserAgent    string
+	MaxBytes     int64
+	Timeout      time.Duration
+	MaxRetries   int
+	RetryBase    time.Duration
+}
+
+const (
+	defaultListMaxBytes   = 128 * 1024 * 1024 // 128 MB hard body cap
+	defaultListTimeout    = 90 * time.Second
+	defaultListMaxRetries = 3
+	defaultListRetryBase  = 1 * time.Second
+)
+
 // DownloadListConditional fetches a remote blocklist using conditional HTTP headers
 // (ETag / If-Modified-Since), SHA-256 hashing, HTML/binary payload rejection, and an
 // optional custom dialer (used to bypass self-blocking via BootstrapResolver).
@@ -425,17 +447,96 @@ func DownloadListConditional(
 	rawURL, etag, lastModified string,
 	dialCtx DialContextFunc,
 ) (DownloadResult, error) {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if dialCtx != nil {
-		tr.DialContext = dialCtx
-	}
-	client := &http.Client{Timeout: 30 * time.Second, Transport: tr}
+	return DownloadListWithOptions(ctx, rawURL, DownloadOptions{
+		ETag:         etag,
+		LastModified: lastModified,
+		DialContext:  dialCtx,
+	})
+}
 
+// DownloadListWithOptions fetches a blocklist using the shared Happy-Eyeballs OutboundDialer,
+// 10s connect timeout, 90s overall timeout, 128 MB body limit, gzip support, conditional
+// ETag/If-Modified-Since headers, and 3 retries with exponential backoff and jitter.
+func DownloadListWithOptions(ctx context.Context, rawURL string, opts DownloadOptions) (DownloadResult, error) {
+	maxBytes := opts.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultListMaxBytes
+	}
+	totalTimeout := opts.Timeout
+	if totalTimeout <= 0 {
+		totalTimeout = defaultListTimeout
+	}
+	maxRetries := opts.MaxRetries
+	if maxRetries <= 0 {
+		maxRetries = defaultListMaxRetries
+	}
+	retryBase := opts.RetryBase
+	if retryBase <= 0 {
+		retryBase = defaultListRetryBase
+	}
+	ua := opts.UserAgent
+	if ua == "" {
+		ua = "Vortex/dev"
+	}
+
+	var client *http.Client
+	if opts.Outbound != nil {
+		client = opts.Outbound.NewHTTPClient(totalTimeout, nil)
+	} else {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSHandshakeTimeout = 10 * time.Second
+		tr.ResponseHeaderTimeout = 30 * time.Second
+		tr.DisableCompression = false
+		if opts.DialContext != nil {
+			tr.DialContext = opts.DialContext
+		}
+		client = &http.Client{Timeout: totalTimeout, Transport: tr}
+	}
+
+	overallCtx, cancelOverall := context.WithTimeout(ctx, totalTimeout)
+	defer cancelOverall()
+
+	var lastErr error
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		if attempt > 0 {
+			backoff := retryBase * time.Duration(1<<(attempt-1))
+			// Add ±25% jitter.
+			jitter := time.Duration(float64(backoff) * (0.75 + rand.Float64()*0.5))
+			timer := time.NewTimer(jitter)
+			select {
+			case <-overallCtx.Done():
+				timer.Stop()
+				if lastErr != nil {
+					return DownloadResult{}, lastErr
+				}
+				return DownloadResult{}, overallCtx.Err()
+			case <-timer.C:
+			}
+		}
+
+		res, retryable, err := downloadListOnce(overallCtx, client, rawURL, opts.ETag, opts.LastModified, ua, maxBytes)
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+		if !retryable || overallCtx.Err() != nil {
+			break
+		}
+	}
+	return DownloadResult{}, lastErr
+}
+
+func downloadListOnce(
+	ctx context.Context,
+	client *http.Client,
+	rawURL, etag, lastModified, userAgent string,
+	maxBytes int64,
+) (DownloadResult, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return DownloadResult{}, err
+		return DownloadResult{}, false, err
 	}
-	req.Header.Set("User-Agent", "VortexDNS/1.0")
+	req.Header.Set("User-Agent", userAgent)
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
@@ -445,7 +546,8 @@ func DownloadListConditional(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return DownloadResult{}, err
+		retryable := !errors.Is(err, context.Canceled)
+		return DownloadResult{}, retryable, err
 	}
 	defer resp.Body.Close()
 
@@ -454,24 +556,28 @@ func DownloadListConditional(
 			NotModified:  true,
 			ETag:         firstNonEmpty(resp.Header.Get("ETag"), etag),
 			LastModified: firstNonEmpty(resp.Header.Get("Last-Modified"), lastModified),
-		}, nil
+		}, false, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return DownloadResult{}, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		return DownloadResult{}, retryable, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml") {
-		return DownloadResult{}, fmt.Errorf("%w: unexpected content-type %q", ErrInvalidListPayload, ct)
+		return DownloadResult{}, false, fmt.Errorf("%w: unexpected content-type %q", ErrInvalidListPayload, ct)
 	}
 
-	limited := io.LimitReader(resp.Body, 64*1024*1024)
+	limited := io.LimitReader(resp.Body, maxBytes+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
-		return DownloadResult{}, err
+		return DownloadResult{}, true, err
+	}
+	if int64(len(data)) > maxBytes {
+		return DownloadResult{}, false, fmt.Errorf("%w: list exceeds max size of %d MB", ErrInvalidListPayload, maxBytes/(1024*1024))
 	}
 	if err := validateListPayload(data); err != nil {
-		return DownloadResult{}, err
+		return DownloadResult{}, false, err
 	}
 
 	sum := sha256.Sum256(data)
@@ -480,7 +586,7 @@ func DownloadListConditional(
 		ETag:         resp.Header.Get("ETag"),
 		LastModified: resp.Header.Get("Last-Modified"),
 		SHA256:       hex.EncodeToString(sum[:]),
-	}, nil
+	}, false, nil
 }
 
 // validateListPayload rejects empty bodies, NUL-containing binary blobs, and HTML/XML error pages.

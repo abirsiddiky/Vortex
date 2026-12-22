@@ -11,6 +11,8 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/vortex-dns/vortex/internal/config"
+	"github.com/vortex-dns/vortex/internal/netutil"
 	"github.com/vortex-dns/vortex/internal/store"
 )
 
@@ -161,6 +164,24 @@ var builtInParentalCategories = map[string][]string{
 	},
 }
 
+// ListRefreshResult summarizes the refresh outcome for a single blocklist subscription.
+type ListRefreshResult struct {
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	Status        string `json:"status"` // "updated", "unchanged", "failed", "cancelled"
+	RuleCount     int    `json:"rule_count"`
+	Error         string `json:"error,omitempty"`
+	ErrorFriendly string `json:"error_friendly,omitempty"`
+}
+
+// RefreshSummary aggregates the outcomes of a bounded concurrent RefreshAllBlocklists run.
+type RefreshSummary struct {
+	Updated   int                 `json:"updated"`
+	Unchanged int                 `json:"unchanged"`
+	Failed    int                 `json:"failed"`
+	Results   []ListRefreshResult `json:"results"`
+}
+
 // Engine evaluates DNS queries against blocklists, allowlists, Adblock modifiers,
 // lightweight DNS rewrites, regexes, safe search, parental categories, per-client policies,
 // CNAME cloaking, and HTTPS SVCB hints.
@@ -170,8 +191,12 @@ type Engine struct {
 	logger *slog.Logger
 	cfg    atomic.Pointer[config.FilterConfig]
 
-	dialMu     sync.RWMutex
-	dialCtxFn  DialContextFunc
+	dialMu    sync.RWMutex
+	dialCtxFn DialContextFunc
+	outbound  *netutil.OutboundDialer
+	cacheDir  string
+	version   string
+	retryBase time.Duration // optional test override for retry backoff
 }
 
 // New creates a new Filter Engine initialized from cfg and optional store.
@@ -179,10 +204,84 @@ func New(cfg config.FilterConfig, st store.ConfigStore, logger *slog.Logger) *En
 	if logger == nil {
 		logger = slog.Default()
 	}
-	e := &Engine{store: st, logger: logger}
+	e := &Engine{store: st, logger: logger, version: "dev"}
 	e.cfg.Store(&cfg)
 	e.snap.Store(e.buildEmptySnapshot(cfg))
 	return e
+}
+
+// SetOutboundDialer attaches the shared Happy-Eyeballs OutboundDialer for list downloads.
+func (e *Engine) SetOutboundDialer(d *netutil.OutboundDialer) {
+	e.dialMu.Lock()
+	e.outbound = d
+	e.dialMu.Unlock()
+}
+
+// SetCacheDir configures the on-disk directory where last-known-good blocklist payloads are cached.
+func (e *Engine) SetCacheDir(dir string) {
+	e.dialMu.Lock()
+	e.cacheDir = dir
+	e.dialMu.Unlock()
+}
+
+// SetVersion sets the Vortex version string used in outbound HTTP User-Agent headers.
+func (e *Engine) SetVersion(ver string) {
+	if strings.TrimSpace(ver) == "" {
+		return
+	}
+	e.dialMu.Lock()
+	e.version = strings.TrimSpace(ver)
+	e.dialMu.Unlock()
+}
+
+func (e *Engine) downloadSettings() (DialContextFunc, *netutil.OutboundDialer, string, string, time.Duration) {
+	e.dialMu.RLock()
+	fn := e.dialCtxFn
+	ob := e.outbound
+	cd := e.cacheDir
+	ver := e.version
+	rb := e.retryBase
+	e.dialMu.RUnlock()
+	if ver == "" {
+		ver = "dev"
+	}
+	return fn, ob, cd, ver, rb
+}
+
+func (e *Engine) saveListCache(id int64, content string) {
+	_, _, dir, _, _ := e.downloadSettings()
+	if dir == "" || id <= 0 || content == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return
+	}
+	dst := filepath.Join(dir, fmt.Sprintf("list-%d.txt", id))
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o640); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, dst)
+}
+
+func (e *Engine) loadListCache(id int64) string {
+	_, _, dir, _, _ := e.downloadSettings()
+	if dir == "" || id <= 0 {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("list-%d.txt", id)))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func (e *Engine) removeListCache(id int64) {
+	_, _, dir, _, _ := e.downloadSettings()
+	if dir == "" || id <= 0 {
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, fmt.Sprintf("list-%d.txt", id)))
 }
 
 // SetBootstrapDialer configures an alternate dialer (e.g., backed by BootstrapResolver) for
@@ -301,13 +400,22 @@ func (e *Engine) Reload(ctx context.Context) error {
 	}
 
 	// Pre-parse all enabled lists once so $badfilter directives can suppress matching rules across all lists.
+	// If SQLite content is empty (e.g. cold boot after disk-only cache), hydrate from the on-disk cache.
 	parsedLists := make([]ParsedList, len(lists))
 	badfilters := make(map[string]struct{})
-	for i, l := range lists {
-		if !l.Enabled || l.Content == "" {
+	for i := range lists {
+		if !lists[i].Enabled {
 			continue
 		}
-		p := ParseList(strings.NewReader(l.Content), l.Format)
+		if lists[i].Content == "" {
+			if cached := e.loadListCache(lists[i].ID); cached != "" {
+				lists[i].Content = cached
+			}
+		}
+		if lists[i].Content == "" {
+			continue
+		}
+		p := ParseList(strings.NewReader(lists[i].Content), lists[i].Format)
 		parsedLists[i] = p
 		for _, bf := range p.BadfilterKeys {
 			badfilters[bf] = struct{}{}
@@ -739,108 +847,318 @@ func (e *Engine) applyCustomRule(
 	}
 }
 
-// RefreshBlocklist downloads a subscription with conditional ETag / If-Modified-Since headers,
-// SHA-256 diffing, HTML/binary/empty payload rejection (preserving cached Content on error),
-// and self-block dialer bypass, then reloads the engine only if content changed.
+// retryBackoff returns the automatic retry delay after consecutive blocklist download failures:
+// 1 min -> 5 min -> 15 min -> 60 min (capped at 60 min).
+func retryBackoff(failures int) time.Duration {
+	switch {
+	case failures <= 1:
+		return 1 * time.Minute
+	case failures == 2:
+		return 5 * time.Minute
+	case failures == 3:
+		return 15 * time.Minute
+	default:
+		return 60 * time.Minute
+	}
+}
+
+// RefreshBlocklist downloads a subscription using the shared Happy-Eyeballs OutboundDialer,
+// conditional ETag/If-Modified-Since headers, SHA-256 diffing, HTML/binary payload rejection,
+// on-disk caching (preserving last-known-good rules on failure), and exponential retry backoff.
 func (e *Engine) RefreshBlocklist(ctx context.Context, id int64) error {
+	_, err := e.refreshBlocklistInternal(ctx, id, true)
+	return err
+}
+
+func (e *Engine) refreshBlocklistInternal(ctx context.Context, id int64, reloadAfter bool) (ListRefreshResult, error) {
 	if e.store == nil {
-		return nil
+		return ListRefreshResult{ID: id, Status: "unchanged"}, nil
 	}
 	bl, err := e.store.GetBlocklist(ctx, id)
 	if err != nil {
-		return err
+		return ListRefreshResult{ID: id, Status: "failed", Error: err.Error(), ErrorFriendly: netutil.FriendlyError(err)}, err
 	}
-	res, err := DownloadListConditional(ctx, bl.URL, bl.ETag, bl.LastModified, e.getBootstrapDialer())
+	if !bl.Enabled {
+		return ListRefreshResult{ID: bl.ID, Name: bl.Name, Status: "unchanged", RuleCount: bl.RuleCount}, nil
+	}
+
+	attemptAt := time.Now().UTC()
+	bl.State = "downloading"
+	bl.LastAttemptAt = &attemptAt
+	_ = e.store.UpdateBlocklist(ctx, bl)
+
+	dialFn, outbound, _, ver, retryBase := e.downloadSettings()
+	dlOpts := DownloadOptions{
+		ETag:         bl.ETag,
+		LastModified: bl.LastModified,
+		DialContext:  dialFn,
+		Outbound:     outbound,
+		UserAgent:    "Vortex/" + ver,
+		RetryBase:    retryBase,
+	}
+	res, err := DownloadListWithOptions(ctx, bl.URL, dlOpts)
 	now := time.Now().UTC()
 	if err != nil {
-		// Cached fallback: preserve existing bl.Content & RuleCount intact!
-		bl.LastError = err.Error()
-		_ = e.store.UpdateBlocklist(ctx, bl)
-		return err
+		if errors.Is(err, context.Canceled) {
+			return ListRefreshResult{ID: bl.ID, Name: bl.Name, Status: "cancelled", RuleCount: bl.RuleCount}, err
+		}
+		// Re-fetch latest metadata so we don't clobber a concurrent Disable/Delete!
+		latest, gerr := e.store.GetBlocklist(context.Background(), id)
+		if gerr != nil {
+			return ListRefreshResult{ID: bl.ID, Name: bl.Name, Status: "cancelled"}, err
+		}
+		if !latest.Enabled {
+			latest.State = "disabled"
+			_ = e.store.UpdateBlocklist(context.Background(), latest)
+			return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "cancelled", RuleCount: latest.RuleCount}, err
+		}
+		// Preserve existing Content, RuleCount, and LastSuccessAt intact!
+		latest.ConsecFailures++
+		nextRetry := now.Add(retryBackoff(latest.ConsecFailures))
+		latest.State = "failed"
+		latest.LastAttemptAt = &now
+		latest.NextRetryAt = &nextRetry
+		latest.LastError = err.Error()
+		latest.LastErrorFriendly = netutil.FriendlyError(err)
+		_ = e.store.UpdateBlocklist(context.Background(), latest)
+		return ListRefreshResult{
+			ID:            latest.ID,
+			Name:          latest.Name,
+			Status:        "failed",
+			RuleCount:     latest.RuleCount,
+			Error:         latest.LastError,
+			ErrorFriendly: latest.LastErrorFriendly,
+		}, err
 	}
 
-	// HTTP 304 Not Modified: skip re-parse and snapshot rebuild.
-	if res.NotModified {
-		bl.ETag = res.ETag
-		bl.LastModified = res.LastModified
-		bl.LastUpdated = &now
-		bl.LastError = ""
-		return e.store.UpdateBlocklist(ctx, bl)
+	// Re-check DB state before committing results (handle concurrent disable/delete).
+	latest, gerr := e.store.GetBlocklist(ctx, id)
+	if gerr != nil {
+		return ListRefreshResult{ID: bl.ID, Name: bl.Name, Status: "cancelled"}, gerr
+	}
+	if !latest.Enabled {
+		latest.State = "disabled"
+		_ = e.store.UpdateBlocklist(context.Background(), latest)
+		return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "cancelled", RuleCount: latest.RuleCount}, nil
 	}
 
-	// SHA-256 unchanged: skip redundant re-parse and snapshot rebuild.
-	if res.SHA256 != "" && bl.SHA256 == res.SHA256 && bl.Content != "" {
-		bl.ETag = res.ETag
-		bl.LastModified = res.LastModified
-		bl.LastUpdated = &now
-		bl.LastError = ""
-		return e.store.UpdateBlocklist(ctx, bl)
+	// HTTP 304 Not Modified or identical SHA-256: skip re-parse and snapshot rebuild.
+	if res.NotModified || (res.SHA256 != "" && latest.SHA256 == res.SHA256 && latest.Content != "") {
+		latest.ETag = firstNonEmpty(res.ETag, latest.ETag)
+		latest.LastModified = firstNonEmpty(res.LastModified, latest.LastModified)
+		latest.LastUpdated = &now
+		latest.LastSuccessAt = &now
+		latest.LastAttemptAt = &now
+		latest.NextRetryAt = nil
+		latest.LastError = ""
+		latest.LastErrorFriendly = ""
+		latest.ConsecFailures = 0
+		latest.State = "ok"
+		if uerr := e.store.UpdateBlocklist(ctx, latest); uerr != nil {
+			return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "failed", Error: uerr.Error()}, uerr
+		}
+		return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "unchanged", RuleCount: latest.RuleCount}, nil
 	}
 
-	parsed := ParseList(strings.NewReader(res.Content), bl.Format)
+	// Parse off-lock before touching SQLite or active filter snapshot.
+	parsed := ParseList(strings.NewReader(res.Content), latest.Format)
 	ruleCount := len(parsed.BlockDomains) + len(parsed.BlockRegex) +
 		len(parsed.AllowDomains) + len(parsed.AllowRegex) +
 		len(parsed.ImportantBlockDomains) + len(parsed.ImportantAllowDomains) +
 		len(parsed.ModRules)
 	// Reject zero-rule replacement when we already have a valid cached list (corrupt upstream guard).
-	if ruleCount == 0 && bl.Content != "" {
-		bl.LastError = errors.New("downloaded list parsed 0 rules; keeping cached version").Error()
-		_ = e.store.UpdateBlocklist(ctx, bl)
-		return fmt.Errorf("%w: 0 rules parsed", ErrInvalidListPayload)
+	if ruleCount == 0 && latest.Content != "" {
+		latest.ConsecFailures++
+		nextRetry := now.Add(retryBackoff(latest.ConsecFailures))
+		latest.State = "failed"
+		latest.LastAttemptAt = &now
+		latest.NextRetryAt = &nextRetry
+		latest.LastError = "downloaded list parsed 0 rules; keeping cached version"
+		latest.LastErrorFriendly = "Downloaded list was empty; keeping previous rules."
+		_ = e.store.UpdateBlocklist(context.Background(), latest)
+		retErr := fmt.Errorf("%w: 0 rules parsed", ErrInvalidListPayload)
+		return ListRefreshResult{
+			ID:            latest.ID,
+			Name:          latest.Name,
+			Status:        "failed",
+			RuleCount:     latest.RuleCount,
+			Error:         latest.LastError,
+			ErrorFriendly: latest.LastErrorFriendly,
+		}, retErr
 	}
 
-	bl.Content = res.Content
-	bl.RuleCount = ruleCount
-	bl.ETag = res.ETag
-	bl.LastModified = res.LastModified
-	bl.SHA256 = res.SHA256
-	bl.LastUpdated = &now
-	bl.LastError = ""
-	if err := e.store.UpdateBlocklist(ctx, bl); err != nil {
-		return err
+	// Save last-known-good payload to disk cache atomically.
+	e.saveListCache(latest.ID, res.Content)
+
+	latest.Content = res.Content
+	latest.RuleCount = ruleCount
+	latest.ETag = res.ETag
+	latest.LastModified = res.LastModified
+	latest.SHA256 = res.SHA256
+	latest.LastUpdated = &now
+	latest.LastSuccessAt = &now
+	latest.LastAttemptAt = &now
+	latest.NextRetryAt = nil
+	latest.LastError = ""
+	latest.LastErrorFriendly = ""
+	latest.ConsecFailures = 0
+	latest.State = "compiling"
+	if err := e.store.UpdateBlocklist(ctx, latest); err != nil {
+		return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "failed", Error: err.Error()}, err
 	}
-	return e.Reload(ctx)
+
+	if reloadAfter {
+		if err := e.Reload(ctx); err != nil {
+			return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "failed", Error: err.Error()}, err
+		}
+	}
+
+	latest.State = "ok"
+	_ = e.store.UpdateBlocklist(context.Background(), latest)
+	return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "updated", RuleCount: ruleCount}, nil
 }
 
-// RefreshAllBlocklists updates every enabled blocklist subscription.
-func (e *Engine) RefreshAllBlocklists(ctx context.Context) {
+const maxRefreshWorkers = 3
+
+// RefreshAllBlocklists updates every enabled blocklist subscription using a bounded
+// worker pool (3 at a time) so one slow/failing list never blocks or fails the others.
+// Rebuilds the compiled filter snapshot once at the end if any list changed.
+func (e *Engine) RefreshAllBlocklists(ctx context.Context) RefreshSummary {
+	var summary RefreshSummary
 	if e.store == nil {
-		return
+		return summary
 	}
 	lists, err := e.store.ListBlocklists(ctx)
 	if err != nil {
 		e.logger.Error("list blocklists failed", "err", err)
-		return
+		return summary
 	}
+
+	var targets []store.Blocklist
 	for _, l := range lists {
-		if !l.Enabled || l.URL == "" {
+		if l.Enabled && l.URL != "" {
+			targets = append(targets, l)
+		}
+	}
+	if len(targets) == 0 {
+		return summary
+	}
+
+	results := make([]ListRefreshResult, len(targets))
+	sem := make(chan struct{}, maxRefreshWorkers)
+	var wg sync.WaitGroup
+	var anyUpdated atomic.Bool
+
+	for i, l := range targets {
+		wg.Add(1)
+		go func(idx int, bl store.Blocklist) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = ListRefreshResult{ID: bl.ID, Name: bl.Name, Status: "cancelled"}
+				return
+			}
+			res, rerr := e.refreshBlocklistInternal(ctx, bl.ID, false)
+			results[idx] = res
+			if rerr != nil {
+				e.logger.Warn("blocklist update failed", "name", bl.Name, "url", bl.URL, "err", rerr)
+			} else {
+				if res.Status == "updated" {
+					anyUpdated.Store(true)
+				}
+				e.logger.Info("blocklist refreshed", "name", bl.Name, "status", res.Status, "rules", res.RuleCount)
+			}
+		}(i, l)
+	}
+	wg.Wait()
+
+	if anyUpdated.Load() {
+		if err := e.Reload(ctx); err != nil {
+			e.logger.Error("filter reload after batch refresh failed", "err", err)
+		}
+	}
+
+	summary.Results = results
+	for _, r := range results {
+		switch r.Status {
+		case "updated":
+			summary.Updated++
+		case "unchanged":
+			summary.Unchanged++
+		case "failed":
+			summary.Failed++
+		}
+	}
+	return summary
+}
+
+// RetryDueBlocklists retries any enabled blocklists in failed state whose next_retry_at has passed.
+func (e *Engine) RetryDueBlocklists(ctx context.Context) int {
+	if e.store == nil {
+		return 0
+	}
+	lists, err := e.store.ListBlocklists(ctx)
+	if err != nil {
+		return 0
+	}
+	now := time.Now().UTC()
+	var due []int64
+	for _, l := range lists {
+		if !l.Enabled || l.URL == "" || l.State != "failed" || l.NextRetryAt == nil {
 			continue
 		}
-		if err := e.RefreshBlocklist(ctx, l.ID); err != nil {
-			e.logger.Warn("blocklist update failed", "name", l.Name, "url", l.URL, "err", err)
-		} else {
-			e.logger.Info("blocklist updated", "name", l.Name)
+		if !l.NextRetryAt.After(now) {
+			due = append(due, l.ID)
 		}
 	}
+	if len(due) == 0 {
+		return 0
+	}
+	retried := 0
+	anyUpdated := false
+	for _, id := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		res, _ := e.refreshBlocklistInternal(ctx, id, false)
+		retried++
+		if res.Status == "updated" {
+			anyUpdated = true
+		}
+	}
+	if anyUpdated {
+		_ = e.Reload(ctx)
+	}
+	return retried
 }
 
 // StartAutoUpdater runs a background loop refreshing enabled blocklists on a jittered schedule
-// (±15% random jitter per interval to prevent synchronized CDN thundering herds).
+// (±15% random jitter) and automatically retrying failed subscriptions when their backoff expires.
 func (e *Engine) StartAutoUpdater(ctx context.Context) {
 	interval := e.cfg.Load().UpdateInterval.Duration
 	if interval <= 0 {
-		return
+		interval = 24 * time.Hour
 	}
 	go func() {
+		fullTimer := time.NewTimer(jitterDuration(interval, 0.15))
+		defer fullTimer.Stop()
+		retryTicker := time.NewTicker(30 * time.Second)
+		defer retryTicker.Stop()
 		for {
-			wait := jitterDuration(interval, 0.15)
-			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return
-			case <-timer.C:
+			case <-retryTicker.C:
+				e.RetryDueBlocklists(ctx)
+			case <-fullTimer.C:
 				e.RefreshAllBlocklists(ctx)
+				nextInterval := e.cfg.Load().UpdateInterval.Duration
+				if nextInterval <= 0 {
+					nextInterval = 24 * time.Hour
+				}
+				fullTimer.Reset(jitterDuration(nextInterval, 0.15))
 			}
 		}
 	}()

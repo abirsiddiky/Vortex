@@ -14,6 +14,14 @@ node:
   # Log format: json or text
   log_format: "json"
 
+# Outbound network & IPv6 reachability settings
+network:
+  # IPv6 policy for outbound connections (blocklists, DoH/DoT/DoQ upstreams, recursive NS):
+  #   auto        - Happy Eyeballs (RFC 8305) with instant IPv4 fallback and 5m cooldown on unreachable IPv6
+  #   prefer-ipv4 - Always try IPv4 first, fall back to IPv6 only if IPv4 fails
+  #   disable     - Never use IPv6 for outbound connections
+  ipv6: "auto"
+
 # DNS listener configuration
 dns:
   # UDP listen address (set to ":53" in production)

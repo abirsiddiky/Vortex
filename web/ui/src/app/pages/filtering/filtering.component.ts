@@ -142,7 +142,48 @@ type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
     .vtx-list-error {
       font-size: var(--text-xs);
       color: var(--status-blocked);
-      margin-top: 2px;
+      margin-top: 4px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+
+    .vtx-list-error__toggle {
+      background: none;
+      border: 0;
+      padding: 0;
+      margin-left: 6px;
+      color: var(--text-secondary);
+      text-decoration: underline;
+      font-size: var(--text-xs);
+      cursor: pointer;
+    }
+
+    .vtx-list-error__raw {
+      margin-top: 4px;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-rail);
+      border: 1px solid var(--border-hairline);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      word-break: break-all;
+      max-width: 520px;
+    }
+
+    .vtx-col-actions {
+      width: 220px;
+      white-space: nowrap;
+    }
+
+    .vtx-col-actions .vtx-inline-actions {
+      flex-wrap: nowrap;
+      justify-content: flex-end;
+    }
+
+    .vtx-list-col {
+      max-width: 440px;
+      word-break: break-word;
     }
   `,
   template: `
@@ -247,7 +288,9 @@ type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
         <section class="vtx-panel" aria-label="Blocklist subscriptions">
           <div class="vtx-panel__head">
             <h2 class="vtx-panel__title">Active subscriptions</h2>
-            <button type="button" class="vtx-btn vtx-btn--compact" (click)="refreshAll()">Update all lists</button>
+            <button type="button" class="vtx-btn vtx-btn--compact" [disabled]="refreshingAll()" (click)="refreshAll()">
+              {{ refreshingAll() ? 'Updating all…' : 'Update all lists' }}
+            </button>
           </div>
 
           <form class="vtx-grid vtx-grid--4 vtx-mb-4" (ngSubmit)="addList()">
@@ -278,28 +321,47 @@ type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
                     <th>Type</th>
                     <th class="vtx-table__num">Rules</th>
                     <th>State</th>
-                    <th class="vtx-table__num">Actions</th>
+                    <th class="vtx-table__num vtx-col-actions">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
                   @for (l of lists(); track l.id) {
                     <tr>
-                      <td data-label="List">
+                      <td data-label="List" class="vtx-list-col">
                         <div>{{ l.name }}</div>
-                        <div class="vtx-secondary" style="font-size:12px;">{{ l.format }}</div>
-                        @if (l.last_error) {
-                          <div class="vtx-list-error">{{ l.last_error }}</div>
+                        <div class="vtx-secondary" style="font-size:12px;">
+                          {{ l.format }}@if (l.last_success_at || l.last_updated) { — Last updated {{ timeAgo(l.last_success_at || l.last_updated) }} }
+                        </div>
+                        @if (l.last_error_friendly || l.last_error) {
+                          <div class="vtx-list-error">
+                            <span>{{ l.last_error_friendly || l.last_error }}</span>
+                            @if (l.next_retry_at) {
+                              <span> {{ retryHint(l.next_retry_at) }}</span>
+                            }
+                            @if (l.last_error) {
+                              <button type="button" class="vtx-list-error__toggle" (click)="toggleErrorDetails(l.id)">
+                                {{ isErrorExpanded(l.id) ? 'Hide details' : 'Details' }}
+                              </button>
+                            }
+                            @if (isErrorExpanded(l.id) && l.last_error) {
+                              <div class="vtx-list-error__raw">{{ l.last_error }}</div>
+                            }
+                          </div>
                         }
                       </td>
                       <td data-label="Type">
                         <vtx-status-chip [status]="l.list_type === 'allow' ? 'allowed' : 'blocked'" [label]="l.list_type === 'allow' ? 'Allowlist' : 'Blocklist'" />
                       </td>
                       <td data-label="Rules" class="vtx-table__num">{{ l.rule_count | number }}</td>
-                      <td data-label="State">{{ l.enabled ? 'Enabled' : 'Disabled' }}</td>
-                      <td data-label="Actions" class="vtx-table__num">
+                      <td data-label="State">
+                        <vtx-status-chip [status]="listStateStatus(l)" [label]="listStateLabel(l)" />
+                      </td>
+                      <td data-label="Actions" class="vtx-table__num vtx-col-actions">
                         <div class="vtx-inline-actions">
                           <button type="button" class="vtx-btn vtx-btn--compact" (click)="toggleList(l)">{{ l.enabled ? 'Disable' : 'Enable' }}</button>
-                          <button type="button" class="vtx-btn vtx-btn--compact" (click)="refreshList(l)">Update</button>
+                          <button type="button" class="vtx-btn vtx-btn--compact" (click)="refreshList(l)">
+                            {{ l.state === 'failed' ? 'Retry now' : 'Update' }}
+                          </button>
                           <button type="button" class="vtx-btn vtx-btn--compact vtx-btn--danger" (click)="pendingDeleteList.set(l)">Delete</button>
                         </div>
                       </td>
@@ -485,6 +547,8 @@ export class FilteringComponent implements OnInit {
   readonly catalogSearch = signal('');
   readonly subscribingId = signal<string | null>(null);
   readonly pendingDeleteList = signal<Blocklist | null>(null);
+  readonly refreshingAll = signal(false);
+  readonly expandedErrors = signal<Set<number>>(new Set());
 
   readonly serviceCategory = signal<string>('all');
   readonly serviceSearch = signal('');
@@ -601,9 +665,74 @@ export class FilteringComponent implements OnInit {
   }
 
   refreshAll(): void {
-    this.api.refreshAllBlocklists().subscribe(() => {
-      this.toast.show('Updating all enabled blocklists');
+    this.refreshingAll.set(true);
+    this.api.refreshAllBlocklists().subscribe({
+      next: (sum) => {
+        this.refreshingAll.set(false);
+        const parts: string[] = [];
+        if (sum.updated) parts.push(`${sum.updated} updated`);
+        if (sum.unchanged) parts.push(`${sum.unchanged} unchanged`);
+        if (sum.failed) parts.push(`${sum.failed} failed`);
+        const msg = parts.length ? parts.join(', ') : 'All lists checked';
+        if (sum.failed > 0) this.toast.error(msg);
+        else this.toast.show(msg);
+        this.load();
+      },
+      error: (err) => {
+        this.refreshingAll.set(false);
+        this.toast.error(err?.error?.error || 'Could not update blocklists.');
+        this.load();
+      },
     });
+  }
+
+  toggleErrorDetails(id: number): void {
+    const next = new Set(this.expandedErrors());
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    this.expandedErrors.set(next);
+  }
+
+  isErrorExpanded(id: number): boolean {
+    return this.expandedErrors().has(id);
+  }
+
+  listStateLabel(l: Blocklist): string {
+    if (!l.enabled || l.state === 'disabled') return 'Disabled';
+    switch (l.state) {
+      case 'downloading':
+        return 'Downloading…';
+      case 'compiling':
+        return 'Compiling…';
+      case 'failed':
+        return 'Failed';
+      case 'ok':
+        return 'Enabled';
+      default:
+        return l.rule_count > 0 ? 'Enabled' : 'Downloading…';
+    }
+  }
+
+  listStateStatus(l: Blocklist): 'cached' | 'blocked' | 'forwarded' | 'allowed' {
+    if (!l.enabled || l.state === 'disabled') return 'allowed';
+    if (l.state === 'failed') return 'blocked';
+    if (l.state === 'downloading' || l.state === 'compiling') return 'forwarded';
+    return 'cached';
+  }
+
+  timeAgo(iso?: string): string {
+    if (!iso) return '';
+    const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+    if (diffSec < 60) return 'just now';
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return `${Math.floor(diffSec / 86400)}d ago`;
+  }
+
+  retryHint(iso?: string): string {
+    if (!iso) return '';
+    const diffMin = Math.max(1, Math.ceil((new Date(iso).getTime() - Date.now()) / 60000));
+    return `Retrying in ${diffMin}m.`;
   }
 
   confirmDeleteList(): void {

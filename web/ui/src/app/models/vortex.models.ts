@@ -148,9 +148,31 @@ export interface Blocklist {
   format: string;
   list_type?: 'block' | 'allow';
   enabled: boolean;
+  state?: 'idle' | 'downloading' | 'compiling' | 'ok' | 'failed' | 'disabled';
   rule_count: number;
   last_updated?: string;
+  last_success_at?: string;
+  last_attempt_at?: string;
+  next_retry_at?: string;
   last_error?: string;
+  last_error_friendly?: string;
+  consec_failures?: number;
+}
+
+export interface ListRefreshResult {
+  id: number;
+  name: string;
+  status: 'updated' | 'unchanged' | 'failed' | 'cancelled';
+  rule_count: number;
+  error?: string;
+  error_friendly?: string;
+}
+
+export interface RefreshSummary {
+  updated: number;
+  unchanged: number;
+  failed: number;
+  results: ListRefreshResult[];
 }
 
 export interface CatalogBlocklist {

@@ -287,6 +287,12 @@ CREATE TABLE IF NOT EXISTS settings (
 	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN etag TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN state TEXT NOT NULL DEFAULT 'idle'`)
+	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN last_success_at DATETIME`)
+	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN last_attempt_at DATETIME`)
+	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN next_retry_at DATETIME`)
+	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN last_error_friendly TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN consec_failures INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE client_policies ADD COLUMN blocked_services_json TEXT NOT NULL DEFAULT '[]'`)
 	// Ensure protected Default group 0 exists and backfill legacy rows into WITHOUT ROWID junctions.
 	_, _ = s.db.Exec(`INSERT OR IGNORE INTO filter_groups (id, name, description, enabled) VALUES (0, 'Default', 'Default filter group applied to unassigned clients', 1)`)
@@ -851,7 +857,9 @@ func (s *SQLiteStore) ListBlocklists(ctx context.Context) ([]Blocklist, error) {
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, url, format, list_type, enabled, rule_count, etag, last_modified, sha256, last_updated, last_error, content, created_at
+		SELECT id, name, url, format, list_type, enabled, state, rule_count, etag, last_modified, sha256,
+		       last_updated, last_success_at, last_attempt_at, next_retry_at, last_error, last_error_friendly,
+		       consec_failures, content, created_at
 		FROM blocklists ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -875,7 +883,9 @@ func (s *SQLiteStore) ListBlocklists(ctx context.Context) ([]Blocklist, error) {
 
 func (s *SQLiteStore) GetBlocklist(ctx context.Context, id int64) (*Blocklist, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, url, format, list_type, enabled, rule_count, etag, last_modified, sha256, last_updated, last_error, content, created_at
+		SELECT id, name, url, format, list_type, enabled, state, rule_count, etag, last_modified, sha256,
+		       last_updated, last_success_at, last_attempt_at, next_retry_at, last_error, last_error_friendly,
+		       consec_failures, content, created_at
 		FROM blocklists WHERE id = ?`, id)
 	b, err := scanBlocklist(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -897,10 +907,11 @@ func (s *SQLiteStore) GetBlocklist(ctx context.Context, id int64) (*Blocklist, e
 func scanBlocklist(row scannable) (Blocklist, error) {
 	var b Blocklist
 	var enabled int
-	var lastUpdated sql.NullTime
+	var lastUpdated, lastSuccess, lastAttempt, nextRetry sql.NullTime
 	err := row.Scan(
-		&b.ID, &b.Name, &b.URL, &b.Format, &b.ListType, &enabled, &b.RuleCount,
-		&b.ETag, &b.LastModified, &b.SHA256, &lastUpdated, &b.LastError, &b.Content, &b.CreatedAt,
+		&b.ID, &b.Name, &b.URL, &b.Format, &b.ListType, &enabled, &b.State, &b.RuleCount,
+		&b.ETag, &b.LastModified, &b.SHA256, &lastUpdated, &lastSuccess, &lastAttempt, &nextRetry,
+		&b.LastError, &b.LastErrorFriendly, &b.ConsecFailures, &b.Content, &b.CreatedAt,
 	)
 	b.Enabled = enabled != 0
 	if b.ListType == "" {
@@ -909,6 +920,32 @@ func scanBlocklist(row scannable) (Blocklist, error) {
 	if lastUpdated.Valid {
 		t := lastUpdated.Time
 		b.LastUpdated = &t
+	}
+	if lastSuccess.Valid {
+		t := lastSuccess.Time
+		b.LastSuccessAt = &t
+	} else if b.LastUpdated != nil && b.RuleCount > 0 {
+		t := *b.LastUpdated
+		b.LastSuccessAt = &t
+	}
+	if lastAttempt.Valid {
+		t := lastAttempt.Time
+		b.LastAttemptAt = &t
+	}
+	if nextRetry.Valid {
+		t := nextRetry.Time
+		b.NextRetryAt = &t
+	}
+	if b.State == "" || b.State == "idle" {
+		if !b.Enabled {
+			b.State = "disabled"
+		} else if b.LastError != "" {
+			b.State = "failed"
+		} else if b.RuleCount > 0 || b.LastSuccessAt != nil {
+			b.State = "ok"
+		} else {
+			b.State = "idle"
+		}
 	}
 	return b, err
 }
@@ -923,6 +960,15 @@ func (s *SQLiteStore) CreateBlocklist(ctx context.Context, b *Blocklist) error {
 	} else {
 		b.ListType = "allow"
 	}
+	if b.State == "" {
+		if !b.Enabled {
+			b.State = "disabled"
+		} else if b.RuleCount > 0 {
+			b.State = "ok"
+		} else {
+			b.State = "downloading"
+		}
+	}
 	b.GroupIDs = normalizeGroupIDs(b.GroupIDs, 0)
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -932,10 +978,13 @@ func (s *SQLiteStore) CreateBlocklist(ctx context.Context, b *Blocklist) error {
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO blocklists (name, url, format, list_type, enabled, rule_count, etag, last_modified, sha256, last_updated, last_error, content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		b.Name, b.URL, b.Format, b.ListType, boolToInt(b.Enabled), b.RuleCount,
-		b.ETag, b.LastModified, b.SHA256, b.LastUpdated, b.LastError, b.Content, now,
+		INSERT INTO blocklists (name, url, format, list_type, enabled, state, rule_count, etag, last_modified, sha256,
+		                        last_updated, last_success_at, last_attempt_at, next_retry_at, last_error, last_error_friendly,
+		                        consec_failures, content, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		b.Name, b.URL, b.Format, b.ListType, boolToInt(b.Enabled), b.State, b.RuleCount,
+		b.ETag, b.LastModified, b.SHA256, b.LastUpdated, b.LastSuccessAt, b.LastAttemptAt, b.NextRetryAt,
+		b.LastError, b.LastErrorFriendly, b.ConsecFailures, b.Content, now,
 	)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -968,10 +1017,13 @@ func (s *SQLiteStore) UpdateBlocklist(ctx context.Context, b *Blocklist) error {
 	defer tx.Rollback()
 
 	res, err := tx.ExecContext(ctx, `
-		UPDATE blocklists SET name=?, url=?, format=?, list_type=?, enabled=?, rule_count=?, etag=?, last_modified=?, sha256=?, last_updated=?, last_error=?, content=?
+		UPDATE blocklists SET name=?, url=?, format=?, list_type=?, enabled=?, state=?, rule_count=?, etag=?, last_modified=?, sha256=?,
+		                      last_updated=?, last_success_at=?, last_attempt_at=?, next_retry_at=?, last_error=?, last_error_friendly=?,
+		                      consec_failures=?, content=?
 		WHERE id=?`,
-		b.Name, b.URL, b.Format, b.ListType, boolToInt(b.Enabled), b.RuleCount,
-		b.ETag, b.LastModified, b.SHA256, b.LastUpdated, b.LastError, b.Content, b.ID,
+		b.Name, b.URL, b.Format, b.ListType, boolToInt(b.Enabled), b.State, b.RuleCount,
+		b.ETag, b.LastModified, b.SHA256, b.LastUpdated, b.LastSuccessAt, b.LastAttemptAt, b.NextRetryAt,
+		b.LastError, b.LastErrorFriendly, b.ConsecFailures, b.Content, b.ID,
 	)
 	if err != nil {
 		return err

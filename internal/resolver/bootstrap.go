@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/vortex-dns/vortex/internal/netutil"
 )
 
 const (
@@ -37,15 +38,31 @@ type bootstrapCacheEntry struct {
 //  3. In-memory TTL cache
 //  4. Parallel race across configured IP-literal bootstrap DNS servers
 type BootstrapResolver struct {
-	servers []string
-	timeout time.Duration
-	client  *dns.Client
+	servers  []string
+	timeout  time.Duration
+	client   *dns.Client
+	outbound *netutil.OutboundDialer
 
 	mu       sync.RWMutex
 	cache    map[string]bootstrapCacheEntry
 	hosts    map[string][]netip.Addr
 	hostsMod time.Time
 	hostsRef string
+}
+
+// SetOutboundDialer attaches the shared OutboundDialer so bootstrap lookups respect
+// network.ipv6 policy and share IPv6 reachability cooldown state.
+func (b *BootstrapResolver) SetOutboundDialer(d *netutil.OutboundDialer) {
+	b.mu.Lock()
+	b.outbound = d
+	b.mu.Unlock()
+}
+
+func (b *BootstrapResolver) getOutbound() *netutil.OutboundDialer {
+	b.mu.RLock()
+	d := b.outbound
+	b.mu.RUnlock()
+	return d
 }
 
 // NewBootstrapResolver creates a caching parallel bootstrap resolver from IP or IP:port strings.
@@ -108,13 +125,22 @@ func (b *BootstrapResolver) LookupIP(ctx context.Context, host string) ([]netip.
 	if entry, ok := b.cache[clean]; ok && now.Before(entry.expiresAt) && len(entry.addrs) > 0 {
 		out := append([]netip.Addr(nil), entry.addrs...)
 		b.mu.RUnlock()
+		if d := b.getOutbound(); d != nil {
+			if ordered := d.FilterAndOrderAddrs(out); len(ordered) > 0 {
+				return ordered, nil
+			}
+		}
 		return out, nil
 	}
 	b.mu.RUnlock()
 
 	// 4. Parallel query across configured IP-literal bootstrap servers.
 	if len(b.servers) == 0 {
-		addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", clean)
+		netKind := "ip"
+		if d := b.getOutbound(); d != nil && d.IPv6Mode() == netutil.IPv6Disable {
+			netKind = "ip4"
+		}
+		addrs, err := net.DefaultResolver.LookupNetIP(ctx, netKind, clean)
 		if err != nil {
 			return nil, fmt.Errorf("bootstrap system lookup %q: %w", clean, err)
 		}
@@ -122,6 +148,11 @@ func (b *BootstrapResolver) LookupIP(ctx context.Context, host string) ([]netip.
 			return nil, fmt.Errorf("bootstrap system lookup %q: no addresses", clean)
 		}
 		b.storeCache(clean, addrs, 5*time.Minute)
+		if d := b.getOutbound(); d != nil {
+			if ordered := d.FilterAndOrderAddrs(addrs); len(ordered) > 0 {
+				return ordered, nil
+			}
+		}
 		return addrs, nil
 	}
 
@@ -132,6 +163,11 @@ func (b *BootstrapResolver) LookupIP(ctx context.Context, host string) ([]netip.
 		if entry, ok := b.cache[clean]; ok && len(entry.addrs) > 0 {
 			out := append([]netip.Addr(nil), entry.addrs...)
 			b.mu.RUnlock()
+			if d := b.getOutbound(); d != nil {
+				if ordered := d.FilterAndOrderAddrs(out); len(ordered) > 0 {
+					return ordered, nil
+				}
+			}
 			return out, nil
 		}
 		b.mu.RUnlock()
@@ -139,6 +175,11 @@ func (b *BootstrapResolver) LookupIP(ctx context.Context, host string) ([]netip.
 	}
 
 	b.storeCache(clean, addrs, ttl)
+	if d := b.getOutbound(); d != nil {
+		if ordered := d.FilterAndOrderAddrs(addrs); len(ordered) > 0 {
+			return ordered, nil
+		}
+	}
 	return addrs, nil
 }
 
@@ -167,6 +208,7 @@ func (b *BootstrapResolver) storeCache(host string, addrs []netip.Addr, ttl time
 
 func (b *BootstrapResolver) queryParallel(ctx context.Context, host string) ([]netip.Addr, time.Duration, error) {
 	type res struct {
+		qtype uint16
 		addrs []netip.Addr
 		ttl   time.Duration
 		err   error
@@ -175,8 +217,11 @@ func (b *BootstrapResolver) queryParallel(ctx context.Context, host string) ([]n
 	qCtx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
 
-	// Race A and AAAA across all bootstrap servers concurrently; prefer first non-empty answer.
+	// Collect BOTH A and AAAA answers so a faster AAAA reply never drops IPv4 records on IPv4-only hosts.
 	qtypes := []uint16{dns.TypeA, dns.TypeAAAA}
+	if d := b.getOutbound(); d != nil && d.IPv6Mode() == netutil.IPv6Disable {
+		qtypes = []uint16{dns.TypeA}
+	}
 	total := len(b.servers) * len(qtypes)
 	ch := make(chan res, total)
 
@@ -191,7 +236,7 @@ func (b *BootstrapResolver) queryParallel(ctx context.Context, host string) ([]n
 				req.RecursionDesired = true
 				resp, _, err := b.client.ExchangeContext(qCtx, req, serverAddr)
 				if err != nil {
-					ch <- res{err: err}
+					ch <- res{qtype: qtype, err: err}
 					return
 				}
 				if resp == nil || resp.Rcode != dns.RcodeSuccess {
@@ -199,40 +244,103 @@ func (b *BootstrapResolver) queryParallel(ctx context.Context, host string) ([]n
 					if resp != nil {
 						rc = resp.Rcode
 					}
-					ch <- res{err: fmt.Errorf("bootstrap %s rcode %d", serverAddr, rc)}
+					ch <- res{qtype: qtype, err: fmt.Errorf("bootstrap %s rcode %d", serverAddr, rc)}
 					return
 				}
 				addrs, minTTL := extractIPAnswers(resp)
 				if len(addrs) == 0 {
-					ch <- res{err: errors.New("no address records")}
+					ch <- res{qtype: qtype, err: errors.New("no address records")}
 					return
 				}
-				ch <- res{addrs: addrs, ttl: minTTL}
+				ch <- res{qtype: qtype, addrs: addrs, ttl: minTTL}
 			}()
 		}
 	}
 
-	var lastErr error
+	var (
+		v4Addrs  []netip.Addr
+		v6Addrs  []netip.Addr
+		minTTL   time.Duration
+		lastErr  error
+		grace    *time.Timer
+		graceCh  <-chan time.Time
+	)
+	stopGrace := func() {
+		if grace != nil {
+			grace.Stop()
+		}
+	}
+	defer stopGrace()
+
+	wantV6 := len(qtypes) > 1
 	for i := 0; i < total; i++ {
 		select {
 		case <-qCtx.Done():
+			if len(v4Addrs) > 0 || len(v6Addrs) > 0 {
+				return mergeBootstrapAddrs(v4Addrs, v6Addrs), minTTL, nil
+			}
 			if lastErr != nil {
 				return nil, 0, fmt.Errorf("bootstrap lookup %q: %w", host, lastErr)
 			}
 			return nil, 0, fmt.Errorf("bootstrap lookup %q: %w", host, qCtx.Err())
+		case <-graceCh:
+			if len(v4Addrs) > 0 || len(v6Addrs) > 0 {
+				return mergeBootstrapAddrs(v4Addrs, v6Addrs), minTTL, nil
+			}
 		case r := <-ch:
 			if r.err == nil && len(r.addrs) > 0 {
-				return r.addrs, r.ttl, nil
-			}
-			if r.err != nil {
+				for _, a := range r.addrs {
+					u := a.Unmap()
+					if u.Is4() {
+						v4Addrs = append(v4Addrs, u)
+					} else {
+						v6Addrs = append(v6Addrs, u)
+					}
+				}
+				if minTTL == 0 || (r.ttl > 0 && r.ttl < minTTL) {
+					minTTL = r.ttl
+				}
+				if !wantV6 && len(v4Addrs) > 0 {
+					return mergeBootstrapAddrs(v4Addrs, nil), minTTL, nil
+				}
+				if len(v4Addrs) > 0 && len(v6Addrs) > 0 {
+					return mergeBootstrapAddrs(v4Addrs, v6Addrs), minTTL, nil
+				}
+				// Wait briefly (150ms) for the complementary address family to arrive.
+				if grace == nil {
+					grace = time.NewTimer(150 * time.Millisecond)
+					graceCh = grace.C
+				}
+			} else if r.err != nil {
 				lastErr = r.err
 			}
 		}
+	}
+	if len(v4Addrs) > 0 || len(v6Addrs) > 0 {
+		return mergeBootstrapAddrs(v4Addrs, v6Addrs), minTTL, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no bootstrap servers returned an address")
 	}
 	return nil, 0, fmt.Errorf("bootstrap lookup %q: %w", host, lastErr)
+}
+
+func mergeBootstrapAddrs(v4, v6 []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, len(v4)+len(v6))
+	out := make([]netip.Addr, 0, len(v4)+len(v6))
+	for _, a := range v4 {
+		if _, dup := seen[a]; !dup {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	for _, a := range v6 {
+		if _, dup := seen[a]; !dup {
+			seen[a] = struct{}{}
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func extractIPAnswers(resp *dns.Msg) ([]netip.Addr, time.Duration) {

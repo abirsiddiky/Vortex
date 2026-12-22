@@ -74,6 +74,26 @@ import { EmptyStateComponent } from '../../shared/empty-state.component';
             <button class="vtx-btn vtx-btn--primary" type="submit">Apply filter settings</button>
           </form>
         </div>
+
+        <form class="vtx-panel" (ngSubmit)="saveNetwork()">
+          <div class="vtx-panel__head">
+            <div>
+              <h2 class="vtx-panel__title">Outbound network and IPv6</h2>
+              <div class="vtx-panel__meta">Controls IPv6 behavior for blocklist downloads, encrypted upstreams, and recursive resolution</div>
+            </div>
+          </div>
+          <div class="vtx-grid vtx-grid--2 vtx-mb-4">
+            <div class="vtx-field">
+              <label class="vtx-label" for="net-ipv6">IPv6 mode</label>
+              <select id="net-ipv6" class="vtx-select" name="netipv6" [(ngModel)]="c.network.ipv6">
+                <option value="auto">Auto (Happy Eyeballs with instant IPv4 fallback)</option>
+                <option value="prefer-ipv4">Prefer IPv4 (try IPv4 first)</option>
+                <option value="disable">Disable IPv6 (IPv4 only)</option>
+              </select>
+            </div>
+          </div>
+          <button class="vtx-btn vtx-btn--primary" type="submit">Apply network settings</button>
+        </form>
       }
 
       <section class="vtx-panel" aria-label="API tokens">
@@ -146,7 +166,12 @@ export class SettingsComponent implements OnInit {
   tokenRole = 'admin';
 
   ngOnInit(): void {
-    this.api.getConfig().subscribe((c) => this.cfg.set(c));
+    this.api.getConfig().subscribe((c) => {
+      if (c && !c['network']) {
+        c['network'] = { ipv6: 'auto' };
+      }
+      this.cfg.set(c);
+    });
     this.loadTokens();
   }
 
@@ -165,6 +190,13 @@ export class SettingsComponent implements OnInit {
     this.api.updateConfig({ filter: this.cfg().filter }).subscribe({
       next: () => this.toast.show('Default filtering settings applied'),
       error: (err) => this.toast.error(err?.error?.error || 'Could not update filter settings.'),
+    });
+  }
+
+  saveNetwork(): void {
+    this.api.updateConfig({ network: this.cfg().network }).subscribe({
+      next: () => this.toast.show('Network IPv6 settings applied'),
+      error: (err) => this.toast.error(err?.error?.error || 'Could not update network settings.'),
     });
   }
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/vortex-dns/vortex/internal/config"
+	"github.com/vortex-dns/vortex/internal/netutil"
 	"github.com/vortex-dns/vortex/internal/store"
 )
 
@@ -20,6 +21,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	var patch struct {
+		Network   *config.NetworkConfig   `json:"network"`
 		Resolver  *config.ResolverConfig  `json:"resolver"`
 		Authority *config.AuthorityConfig `json:"authority"`
 		Filter    *config.FilterConfig    `json:"filter"`
@@ -32,6 +34,18 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+
+	if patch.Network != nil {
+		mode, err := netutil.ParseIPv6Mode(patch.Network.IPv6)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.deps.Config.Network.IPv6 = mode.String()
+		if s.deps.Resolver != nil && s.deps.Resolver.OutboundDialer() != nil {
+			s.deps.Resolver.OutboundDialer().SetIPv6Mode(mode)
+		}
+	}
 
 	if patch.Resolver != nil {
 		if err := s.deps.Resolver.UpdateConfig(*patch.Resolver); err != nil {

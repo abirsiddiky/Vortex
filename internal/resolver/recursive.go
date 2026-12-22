@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/vortex-dns/vortex/internal/netutil"
 )
 
 const (
@@ -284,19 +286,43 @@ func (r *Resolver) queryRankedServers(
 	now := time.Now()
 	ranked := r.speeds.RankServers(candidates, now)
 
-	// Partition into unthrottled vs throttled so we never waste timeouts on known-down NS IPs.
-	active := make([]string, 0, len(ranked))
+	// Partition into unthrottled vs throttled, and skip unreachable IPv6 nameservers immediately
+	// when network.ipv6 is disabled or IPv6 recently failed with ENETUNREACH/EHOSTUNREACH.
+	outbound := r.OutboundDialer()
+	skipV6 := outbound != nil && outbound.ShouldSkipIPv6()
+	preferV4 := outbound != nil && outbound.IPv6Mode() == netutil.IPv6PreferIPv4
+
+	activeV4 := make([]string, 0, len(ranked))
+	activeV6 := make([]string, 0, len(ranked))
 	throttled := make([]string, 0, len(ranked))
 	for _, addr := range ranked {
+		isV6 := isIPv6HostPort(addr)
+		if isV6 && skipV6 {
+			continue
+		}
 		if r.throttle.IsThrottled(addr, curQName, curQType, isRoot, now) {
 			throttled = append(throttled, addr)
+			continue
+		}
+		if isV6 {
+			activeV6 = append(activeV6, addr)
 		} else {
-			active = append(active, addr)
+			activeV4 = append(activeV4, addr)
 		}
 	}
-	order := active
+	var order []string
+	if preferV4 || skipV6 {
+		order = append(activeV4, activeV6...)
+	} else {
+		order = make([]string, 0, len(activeV4)+len(activeV6))
+		order = append(order, activeV4...)
+		order = append(order, activeV6...)
+	}
 	if len(order) == 0 {
 		order = throttled
+	}
+	if len(order) == 0 {
+		order = ranked
 	}
 
 	limit := len(order)
@@ -316,10 +342,20 @@ func (r *Resolver) queryRankedServers(
 		tNow := time.Now()
 
 		if err != nil || resp == nil {
+			if outbound != nil && err != nil {
+				if ip, ok := parseHostPortAddr(addr); ok && ip.Is6() {
+					outbound.RecordIPv6Error(ip, err)
+				}
+			}
 			r.speeds.Penalize(addr, tNow)
 			r.throttle.RecordFailure(addr, curQName, curQType, ThrottleTimeout, isRoot, false, tNow)
 			lastErr = err
 			continue
+		}
+		if outbound != nil {
+			if ip, ok := parseHostPortAddr(addr); ok && ip.Is6() {
+				outbound.RecordIPv6Success(ip)
+			}
 		}
 		if use0x20 && len(resp.Question) > 0 && resp.Question[0].Name != wireName {
 			r.speeds.Penalize(addr, tNow)
@@ -634,4 +670,21 @@ func firstCNAME(rrs []dns.RR) *dns.CNAME {
 		}
 	}
 	return nil
+}
+
+func parseHostPortAddr(hostPort string) (netip.Addr, bool) {
+	host, _, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		host = hostPort
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
+func isIPv6HostPort(hostPort string) bool {
+	ip, ok := parseHostPortAddr(hostPort)
+	return ok && ip.Is6()
 }

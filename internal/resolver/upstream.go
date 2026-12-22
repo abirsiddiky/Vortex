@@ -19,6 +19,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
 	"github.com/vortex-dns/vortex/internal/config"
+	"github.com/vortex-dns/vortex/internal/netutil"
 )
 
 // UpstreamStats holds runtime health and performance metrics for a single upstream.
@@ -159,23 +160,50 @@ func NewUpstreamWithBootstrap(cfg config.UpstreamConfig, timeout time.Duration, 
 		up.dohURL = raw
 		up.dialPort = port
 		up.dialAddr = net.JoinHostPort(dialHost, port)
-		dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
-		tr := &http.Transport{
-			ForceAttemptHTTP2:   true,
-			MaxIdleConns:        64,
-			MaxIdleConnsPerHost: 32,
-			IdleConnTimeout:     90 * time.Second,
-			TLSClientConfig: &tls.Config{
-				ServerName: up.serverName,
-				MinVersion: tls.VersionTLS12,
-			},
-			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				target, derr := up.resolveDialAddr(ctx)
+		tlsCfg := &tls.Config{
+			ServerName: up.serverName,
+			MinVersion: tls.VersionTLS12,
+		}
+		var dialCtx func(ctx context.Context, network, addr string) (net.Conn, error)
+		if boot != nil && boot.getOutbound() != nil {
+			outbound := boot.getOutbound()
+			dialCtx = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				if !up.needsBootstrap {
+					return outbound.DialContext(ctx, network, up.dialAddr)
+				}
+				ips, derr := boot.LookupIP(ctx, up.dialHost)
 				if derr != nil {
 					return nil, derr
 				}
-				return dialer.DialContext(ctx, network, target)
-			},
+				return outbound.DialAddrs(ctx, network, ips, up.dialPort)
+			}
+		} else {
+			dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+			dialCtx = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				targets, derr := up.resolveDialAddrs(ctx)
+				if derr != nil {
+					return nil, derr
+				}
+				var lastErr error
+				for _, t := range targets {
+					c, cerr := dialer.DialContext(ctx, network, t)
+					if cerr == nil {
+						return c, nil
+					}
+					lastErr = cerr
+				}
+				return nil, lastErr
+			}
+		}
+		tr := &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   timeout,
+			ResponseHeaderTimeout: timeout,
+			TLSClientConfig:       tlsCfg,
+			DialContext:           dialCtx,
 		}
 		up.httpClient = &http.Client{Transport: tr, Timeout: timeout}
 
@@ -194,15 +222,60 @@ func NewUpstreamWithBootstrap(cfg config.UpstreamConfig, timeout time.Duration, 
 	return up, nil
 }
 
-func (u *Upstream) resolveDialAddr(ctx context.Context) (string, error) {
+func (u *Upstream) resolveDialAddrs(ctx context.Context) ([]string, error) {
 	if !u.needsBootstrap || u.bootstrap == nil {
-		return u.dialAddr, nil
+		return []string{u.dialAddr}, nil
 	}
 	ips, err := u.bootstrap.LookupIP(ctx, u.dialHost)
 	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		out = append(out, net.JoinHostPort(ip.String(), u.dialPort))
+	}
+	return out, nil
+}
+
+func (u *Upstream) resolveDialAddr(ctx context.Context) (string, error) {
+	addrs, err := u.resolveDialAddrs(ctx)
+	if err != nil {
 		return "", err
 	}
-	return net.JoinHostPort(ips[0].String(), u.dialPort), nil
+	return addrs[0], nil
+}
+
+func (u *Upstream) exchangeMultiAddr(ctx context.Context, req *dns.Msg, fn func(target string) (*dns.Msg, error)) (*dns.Msg, error) {
+	targets, err := u.resolveDialAddrs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var outbound *netutil.OutboundDialer
+	if u.bootstrap != nil {
+		outbound = u.bootstrap.getOutbound()
+	}
+	var lastErr error
+	for _, target := range targets {
+		resp, err := fn(target)
+		if err == nil && resp != nil {
+			if outbound != nil {
+				if ip, ok := parseHostPortAddr(target); ok && ip.Is6() {
+					outbound.RecordIPv6Success(ip)
+				}
+			}
+			return resp, nil
+		}
+		if outbound != nil && err != nil {
+			if ip, ok := parseHostPortAddr(target); ok && ip.Is6() {
+				outbound.RecordIPv6Error(ip, err)
+			}
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
 }
 
 // Exchange sends a DNS query to this upstream and updates EWMA latency and health state.
@@ -217,26 +290,23 @@ func (u *Upstream) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, time.D
 
 	switch u.proto {
 	case "udp":
-		var target string
-		target, err = u.resolveDialAddr(ctx)
-		if err == nil {
-			resp, _, err = u.udpClient.ExchangeContext(ctx, req, target)
-			if err == nil && resp != nil && resp.Truncated {
-				resp, _, err = u.tcpClient.ExchangeContext(ctx, req, target)
+		resp, err = u.exchangeMultiAddr(ctx, req, func(target string) (*dns.Msg, error) {
+			r, _, e := u.udpClient.ExchangeContext(ctx, req, target)
+			if e == nil && r != nil && r.Truncated {
+				r, _, e = u.tcpClient.ExchangeContext(ctx, req, target)
 			}
-		}
+			return r, e
+		})
 	case "tcp":
-		var target string
-		target, err = u.resolveDialAddr(ctx)
-		if err == nil {
-			resp, _, err = u.tcpClient.ExchangeContext(ctx, req, target)
-		}
+		resp, err = u.exchangeMultiAddr(ctx, req, func(target string) (*dns.Msg, error) {
+			r, _, e := u.tcpClient.ExchangeContext(ctx, req, target)
+			return r, e
+		})
 	case "dot":
-		var target string
-		target, err = u.resolveDialAddr(ctx)
-		if err == nil {
-			resp, _, err = u.dotClient.ExchangeContext(ctx, req, target)
-		}
+		resp, err = u.exchangeMultiAddr(ctx, req, func(target string) (*dns.Msg, error) {
+			r, _, e := u.dotClient.ExchangeContext(ctx, req, target)
+			return r, e
+		})
 	case "doh":
 		resp, err = u.exchangeDoH(ctx, req)
 	case "doq":

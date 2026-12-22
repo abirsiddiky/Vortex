@@ -13,6 +13,7 @@ import {
   DnsRecord,
   FilterRule,
   QueryEvent,
+  RefreshSummary,
   TimeSeriesBucket,
   UpstreamStats,
   Zone,
@@ -110,7 +111,7 @@ export class ApiService {
     return this.http.post<Blocklist>(`${this.base}/filter/lists/${id}/refresh`, {});
   }
   refreshAllBlocklists() {
-    return this.http.post(`${this.base}/filter/lists/refresh`, {});
+    return this.http.post<RefreshSummary>(`${this.base}/filter/lists/refresh`, {});
   }
   listFilterRules() {
     return this.http.get<FilterRule[]>(`${this.base}/filter/rules`);

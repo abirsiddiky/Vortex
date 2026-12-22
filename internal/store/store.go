@@ -100,21 +100,27 @@ type FilterGroup struct {
 
 // Blocklist represents a remote or local filter subscription (blocklist or allowlist).
 type Blocklist struct {
-	ID           int64      `json:"id"`
-	Name         string     `json:"name"`
-	URL          string     `json:"url"`
-	Format       string     `json:"format"`                // "hosts", "domains", "adblock"
-	ListType     string     `json:"list_type"`             // "block" (default) or "allow"
-	GroupIDs     []int64    `json:"group_ids,omitempty"`   // Assigned filter_groups (defaults to [0])
-	Enabled      bool       `json:"enabled"`
-	RuleCount    int        `json:"rule_count"`
-	ETag         string     `json:"etag,omitempty"`
-	LastModified string     `json:"last_modified,omitempty"`
-	SHA256       string     `json:"sha256,omitempty"`
-	LastUpdated  *time.Time `json:"last_updated,omitempty"`
-	LastError    string     `json:"last_error,omitempty"`
-	Content      string     `json:"-"` // Cached raw content for fast offline reload & cluster replication
-	CreatedAt    time.Time  `json:"created_at"`
+	ID                int64      `json:"id"`
+	Name              string     `json:"name"`
+	URL               string     `json:"url"`
+	Format            string     `json:"format"`                // "hosts", "domains", "adblock"
+	ListType          string     `json:"list_type"`             // "block" (default) or "allow"
+	GroupIDs          []int64    `json:"group_ids,omitempty"`   // Assigned filter_groups (defaults to [0])
+	Enabled           bool       `json:"enabled"`
+	State             string     `json:"state"`                 // "idle", "downloading", "compiling", "ok", "failed", "disabled"
+	RuleCount         int        `json:"rule_count"`
+	ETag              string     `json:"etag,omitempty"`
+	LastModified      string     `json:"last_modified,omitempty"`
+	SHA256            string     `json:"sha256,omitempty"`
+	LastUpdated       *time.Time `json:"last_updated,omitempty"`
+	LastSuccessAt     *time.Time `json:"last_success_at,omitempty"`
+	LastAttemptAt     *time.Time `json:"last_attempt_at,omitempty"`
+	NextRetryAt       *time.Time `json:"next_retry_at,omitempty"`
+	LastError         string     `json:"last_error,omitempty"`
+	LastErrorFriendly string     `json:"last_error_friendly,omitempty"`
+	ConsecFailures    int        `json:"consec_failures,omitempty"`
+	Content           string     `json:"-"` // Cached raw content for fast offline reload & cluster replication
+	CreatedAt         time.Time  `json:"created_at"`
 }
 
 // DNSRewrite maps an exact domain or wildcard suffix to a synthetic IP or CNAME answer
