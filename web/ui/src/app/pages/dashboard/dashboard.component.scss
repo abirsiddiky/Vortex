@@ -1,0 +1,50 @@
+.vtx-chart-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.vtx-chart-wrap--primary {
+  height: 256px;
+}
+
+.vtx-chart-wrap--upstream {
+  height: 256px;
+}
+
+.vtx-chart-wrap--history {
+  height: 204px;
+}
+
+.vtx-series-labels {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.vtx-series-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vtx-series-label::before {
+  content: '';
+  width: 10px;
+  height: 2px;
+  background: var(--status-forwarded);
+}
+
+.vtx-series-label[data-series='blocked']::before {
+  background: var(--status-blocked);
+}
+
+.vtx-tables-grid {
+  padding-top: var(--space-2);
+  row-gap: var(--space-6);
+}
+
+.vtx-blocked-count {
+  color: var(--status-blocked);
+}

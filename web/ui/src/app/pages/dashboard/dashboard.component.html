@@ -1,0 +1,316 @@
+<div class="vtx-page-header">
+  <div>
+    <h1 class="vtx-page-title">Dashboard</h1>
+  </div>
+
+  <div class="vtx-actions">
+    <div class="vtx-segmented" role="group" aria-label="History time range">
+      @for (w of windows; track w) {
+        <button
+          type="button"
+          class="vtx-segmented__item"
+          [attr.aria-pressed]="historyWindow() === w"
+          (click)="loadHistory(w)"
+        >
+          {{ w }}
+        </button>
+      }
+    </div>
+
+    <button
+      type="button"
+      class="vtx-btn"
+      [attr.aria-expanded]="confirmFlushOpen()"
+      (click)="confirmFlushOpen.set(!confirmFlushOpen())"
+    >
+      Flush cache
+    </button>
+  </div>
+</div>
+
+<vtx-confirm-bar
+  [open]="confirmFlushOpen()"
+  message="Remove all cached answers? Vortex will re-query upstreams."
+  confirmLabel="Flush cache"
+  cancelLabel="Cancel"
+  [busy]="flushing()"
+  (confirmed)="confirmFlush()"
+  (cancelled)="confirmFlushOpen.set(false)"
+/>
+
+<div class="vtx-stack">
+  <!-- Focal live element: Query river -->
+  <vtx-query-river />
+
+  @if (data(); as d) {
+    <!-- Unified stat band directly beneath the river -->
+    <vtx-stat-band [data]="statBand()" />
+
+    <!-- Asymmetric telemetry row: QPS trace (65%) + Upstream response time (35%) -->
+    <div class="vtx-grid vtx-grid--split">
+      <section class="vtx-panel" aria-label="Queries per second, last minute">
+        <div class="vtx-panel__head">
+          <h2 class="vtx-panel__title">Queries per second, last minute</h2>
+          @if (hasLiveTraffic()) {
+            <div class="vtx-series-labels">
+              <span class="vtx-series-label" data-series="total">Total</span>
+              <span class="vtx-series-label" data-series="blocked">Blocked</span>
+            </div>
+          }
+        </div>
+
+        @if (hasLiveTraffic()) {
+          <div class="vtx-chart-wrap vtx-chart-wrap--primary">
+            <canvas #qpsCanvas aria-label="Queries per second over the last minute"></canvas>
+          </div>
+        } @else {
+          <vtx-empty-state
+            title="No queries in the last minute"
+            guidance="Set this server's IP as the DNS server on a device or router to see live traffic here."
+          />
+        }
+      </section>
+
+      <section class="vtx-panel" aria-label="Upstream response time">
+        <div class="vtx-panel__head">
+          <h2 class="vtx-panel__title">Upstream response time</h2>
+        </div>
+
+        @if (d.upstreams.length > 0) {
+          <div class="vtx-chart-wrap vtx-chart-wrap--upstream">
+            <canvas #upstreamCanvas aria-label="Upstream response times sorted slowest to fastest"></canvas>
+          </div>
+        } @else {
+          <vtx-empty-state
+            title="No upstream resolvers configured"
+            guidance="Add a DoH, DoT, DoQ, or UDP upstream on the Upstreams page, or switch to recursive mode."
+          />
+        }
+      </section>
+    </div>
+
+    <!-- Full-width historical queries chart -->
+    <section class="vtx-panel" aria-label="Queries over time">
+      <div class="vtx-panel__head">
+        <h2 class="vtx-panel__title">Queries over time</h2>
+        <span class="vtx-panel__meta">Last {{ historyWindow() }}</span>
+      </div>
+
+      @if (history().length > 0) {
+        <div class="vtx-chart-wrap vtx-chart-wrap--history">
+          <canvas #historyCanvas aria-label="Historical DNS query volume"></canvas>
+        </div>
+      } @else {
+        <vtx-empty-state
+          title="No historical data for this period yet"
+          guidance="Vortex records time-series rollups every minute once queries are received."
+        />
+      }
+    </section>
+
+    <!-- Ranked proportional lists directly on the page background -->
+    <div class="vtx-grid vtx-grid--2 vtx-tables-grid">
+      <section class="vtx-section" aria-label="Top queried domains">
+        <div class="vtx-section__head">
+          <h2 class="vtx-section__title">Top queried domains</h2>
+        </div>
+
+        @if (d.summary.top_domains.length > 0) {
+          <div class="vtx-bar-list">
+            @for (item of d.summary.top_domains; track item.key) {
+              <div class="vtx-bar-row">
+                <span class="vtx-bar-row__label vtx-data" [title]="item.key">{{ item.key }}</span>
+                <span class="vtx-bar-row__value">{{ item.count | number }}</span>
+                <div class="vtx-bar-track" aria-hidden="true">
+                  <div class="vtx-bar-fill" [style.width.%]="barPercent(item.count, d.summary.top_domains)"></div>
+                </div>
+              </div>
+            }
+          </div>
+        } @else {
+          <vtx-empty-state
+            [compact]="true"
+            title="No queried domains yet"
+            guidance="Domains appear here as devices resolve names through Vortex."
+          />
+        }
+      </section>
+
+      <section class="vtx-section" aria-label="Top blocked domains">
+        <div class="vtx-section__head">
+          <h2 class="vtx-section__title">Top blocked domains</h2>
+        </div>
+
+        @if (d.summary.top_blocked.length > 0) {
+          <div class="vtx-bar-list">
+            @for (item of d.summary.top_blocked; track item.key) {
+              <div class="vtx-bar-row">
+                <span class="vtx-bar-row__label vtx-data" [title]="item.key">{{ item.key }}</span>
+                <span class="vtx-bar-row__value vtx-blocked-count">{{ item.count | number }}</span>
+                <div class="vtx-bar-track" aria-hidden="true">
+                  <div class="vtx-bar-fill vtx-bar-fill--blocked" [style.width.%]="barPercent(item.count, d.summary.top_blocked)"></div>
+                </div>
+              </div>
+            }
+          </div>
+        } @else {
+          <vtx-empty-state
+            [compact]="true"
+            title="No queries blocked yet"
+            guidance="Enable a blocklist or block a service on the Filtering page."
+          />
+        }
+      </section>
+
+      <section class="vtx-section" aria-label="Query types and transports">
+        <div class="vtx-section__head">
+          <h2 class="vtx-section__title">Query types and transports</h2>
+        </div>
+
+        @if ((d.summary.query_types?.length || 0) > 0 || (d.summary.protocols?.length || 0) > 0) {
+          <div class="vtx-grid vtx-grid--2">
+            <div>
+              <div class="vtx-label vtx-mb-3">Record types</div>
+              <div class="vtx-bar-list">
+                @for (qt of (d.summary.query_types || []).slice(0, 6); track qt.key) {
+                  <div class="vtx-bar-row">
+                    <span class="vtx-bar-row__label vtx-data">{{ qt.key }}</span>
+                    <span class="vtx-bar-row__value">{{ qt.count | number }}</span>
+                    <div class="vtx-bar-track" aria-hidden="true">
+                      <div class="vtx-bar-fill vtx-bar-fill--neutral" [style.width.%]="barPercent(qt.count, d.summary.query_types || [])"></div>
+                    </div>
+                  </div>
+                }
+              </div>
+            </div>
+            <div>
+              <div class="vtx-label vtx-mb-3">Transports</div>
+              <div class="vtx-bar-list">
+                @for (pr of (d.summary.protocols || []).slice(0, 6); track pr.key) {
+                  <div class="vtx-bar-row">
+                    <span class="vtx-bar-row__label vtx-data">{{ pr.key.toUpperCase() }}</span>
+                    <span class="vtx-bar-row__value">{{ pr.count | number }}</span>
+                    <div class="vtx-bar-track" aria-hidden="true">
+                      <div class="vtx-bar-fill vtx-bar-fill--cached" [style.width.%]="barPercent(pr.count, d.summary.protocols || [])"></div>
+                    </div>
+                  </div>
+                }
+              </div>
+            </div>
+          </div>
+        } @else {
+          <vtx-empty-state
+            [compact]="true"
+            title="No traffic breakdown yet"
+            guidance="Record type and protocol counts populate as queries arrive."
+          />
+        }
+      </section>
+
+      <section class="vtx-section" aria-label="Top clients">
+        <div class="vtx-section__head">
+          <h2 class="vtx-section__title">Top clients</h2>
+        </div>
+
+        @if (d.summary.top_clients.length > 0) {
+          <div class="vtx-bar-list">
+            @for (item of d.summary.top_clients; track item.key) {
+              <div class="vtx-bar-row">
+                <span class="vtx-bar-row__label vtx-data">{{ item.key }}</span>
+                <span class="vtx-bar-row__value">{{ item.count | number }}</span>
+                <div class="vtx-bar-track" aria-hidden="true">
+                  <div class="vtx-bar-fill vtx-bar-fill--neutral" [style.width.%]="barPercent(item.count, d.summary.top_clients)"></div>
+                </div>
+              </div>
+            }
+          </div>
+        } @else {
+          <vtx-empty-state
+            [compact]="true"
+            title="No clients seen yet"
+            guidance="Point a device or DHCP server at Vortex to see per-client query counts."
+          />
+        }
+      </section>
+
+      <section class="vtx-section" aria-label="Response codes">
+        <div class="vtx-section__head">
+          <h2 class="vtx-section__title">Response codes</h2>
+        </div>
+
+        @if ((d.summary.rcodes?.length || 0) > 0) {
+          <div class="vtx-bar-list">
+            @for (rc of (d.summary.rcodes || []).slice(0, 6); track rc.key) {
+              <div class="vtx-bar-row">
+                <span class="vtx-bar-row__label vtx-data">{{ rc.key }}</span>
+                <span class="vtx-bar-row__value">{{ rc.count | number }}</span>
+                <div class="vtx-bar-track" aria-hidden="true">
+                  <div
+                    class="vtx-bar-fill"
+                    [class.vtx-bar-fill--blocked]="rc.key === 'SERVFAIL' || rc.key === 'REFUSED'"
+                    [class.vtx-bar-fill--cached]="rc.key === 'NOERROR'"
+                    [class.vtx-bar-fill--neutral]="rc.key !== 'NOERROR' && rc.key !== 'SERVFAIL' && rc.key !== 'REFUSED'"
+                    [style.width.%]="barPercent(rc.count, d.summary.rcodes || [])"
+                  ></div>
+                </div>
+              </div>
+            }
+          </div>
+        } @else {
+          <vtx-empty-state
+            [compact]="true"
+            title="No responses recorded yet"
+            guidance="Response codes appear once Vortex answers its first DNS query."
+          />
+        }
+      </section>
+
+      <section class="vtx-section" aria-label="Server runtime">
+        <div class="vtx-section__head">
+          <h2 class="vtx-section__title">Server runtime</h2>
+        </div>
+
+        <div class="vtx-table-wrap">
+          <table class="vtx-table">
+            <tbody>
+              <tr>
+                <td class="vtx-secondary">CPU cores</td>
+                <td class="vtx-table__num">{{ d.summary.system.num_cpu }}</td>
+              </tr>
+              <tr>
+                <td class="vtx-secondary">Memory allocated</td>
+                <td class="vtx-table__num">{{ d.summary.system.alloc_mb | number:'1.1-1' }} MB</td>
+              </tr>
+              <tr>
+                <td class="vtx-secondary">Memory reserved by runtime</td>
+                <td class="vtx-table__num">{{ d.summary.system.sys_mb | number:'1.1-1' }} MB</td>
+              </tr>
+              <tr>
+                <td class="vtx-secondary">Active goroutines</td>
+                <td class="vtx-table__num">{{ d.summary.system.goroutines | number }}</td>
+              </tr>
+              <tr>
+                <td class="vtx-secondary">Uptime</td>
+                <td class="vtx-table__num">{{ formatUptime(d.summary.system.uptime_seconds) }}</td>
+              </tr>
+              <tr>
+                <td class="vtx-secondary">Go runtime</td>
+                <td class="vtx-table__num vtx-data">{{ d.summary.system.go_version }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  } @else if (loadError()) {
+    <div class="vtx-panel">
+      <vtx-empty-state
+        [compact]="true"
+        title="Could not load dashboard metrics"
+        [guidance]="loadError()"
+      />
+    </div>
+  } @else {
+    <div class="vtx-panel vtx-secondary">Loading dashboard data…</div>
+  }
+</div>

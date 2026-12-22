@@ -1,0 +1,183 @@
+@if (auth.token()) {
+  <div class="vtx-shell">
+    @if (mobileMenuOpen()) {
+      <div
+        class="vtx-backdrop"
+        aria-hidden="true"
+        (click)="mobileMenuOpen.set(false)"
+      ></div>
+    }
+
+    <aside
+      class="vtx-sidebar"
+      [class.vtx-sidebar--open]="mobileMenuOpen()"
+      aria-label="Primary navigation"
+    >
+      <div class="vtx-brand">
+        <div class="vtx-brand__id">
+          <svg class="vtx-brand__mark" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="7.25" stroke="currentColor" stroke-width="1.5" stroke-dasharray="14 6" />
+            <circle cx="9" cy="9" r="3.75" stroke="currentColor" stroke-width="1.5" stroke-dasharray="9 4" />
+            <circle cx="9" cy="9" r="1.25" fill="currentColor" />
+          </svg>
+          <span class="vtx-brand__name">Vortex</span>
+        </div>
+        <button
+          type="button"
+          class="vtx-btn vtx-btn--ghost vtx-btn--compact vtx-sidebar__close"
+          aria-label="Close navigation"
+          (click)="mobileMenuOpen.set(false)"
+        >
+          ×
+        </button>
+      </div>
+
+      <nav class="vtx-nav">
+        @for (group of navGroups; track group.label; let first = $first) {
+          <div class="vtx-nav__group" [class.vtx-nav__group--spaced]="!first">
+            <div class="vtx-nav__heading">{{ group.label }}</div>
+            @for (item of group.items; track item.path) {
+              <a
+                [routerLink]="item.path"
+                routerLinkActive="vtx-nav__link--active"
+                class="vtx-nav__link"
+                (click)="mobileMenuOpen.set(false)"
+              >
+                <span class="vtx-nav__icon" aria-hidden="true">
+                  @switch (item.icon) {
+                    @case ('dashboard') {
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <path d="M2 10.5L5.5 7L8.5 9.5L14 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    }
+                    @case ('log') {
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <path d="M2.5 4.5H13.5M2.5 8H11M2.5 11.5H9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                    }
+                    @case ('filter') {
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M4.2 11.8L11.8 4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                    }
+                    @case ('zones') {
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M2.5 6.5H13.5M7 6.5V13.5" stroke="currentColor" stroke-width="1.5" />
+                      </svg>
+                    }
+                    @case ('clients') {
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <rect x="2" y="3" width="12" height="8" rx="1.5" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M5.5 13.5H10.5M8 11V13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                    }
+                    @case ('upstreams') {
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <path d="M4.5 12V4M4.5 4L2.5 6M4.5 4L6.5 6M11.5 4V12M11.5 12L9.5 10M11.5 12L13.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    }
+                    @case ('cluster') {
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <circle cx="8" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.5" />
+                        <circle cx="3.5" cy="12" r="1.75" stroke="currentColor" stroke-width="1.5" />
+                        <circle cx="12.5" cy="12" r="1.75" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M7.1 5.1L4.4 10.4M8.9 5.1L11.6 10.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                    }
+                    @case ('settings') {
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <circle cx="8" cy="8" r="2.25" stroke="currentColor" stroke-width="1.5" />
+                        <path d="M8 2.25V3.75M8 12.25V13.75M2.25 8H3.75M12.25 8H13.75M3.9 3.9L5 5M11 11L12.1 12.1M12.1 3.9L11 5M5 11L3.9 12.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                      </svg>
+                    }
+                  }
+                </span>
+                <span class="vtx-nav__label">{{ item.label }}</span>
+              </a>
+            }
+          </div>
+        }
+      </nav>
+
+      <div class="vtx-sidebar__footer">
+        <div class="vtx-server-status" aria-live="polite">
+          <div class="vtx-server-status__row">
+            <span>Status</span>
+            <span class="vtx-server-status__state">
+              <span
+                class="vtx-status-dot"
+                [class.vtx-status-dot--ok]="realtime.connected()"
+                [class.vtx-status-dot--warn]="!realtime.connected()"
+              ></span>
+              {{ realtime.connected() ? 'Resolving' : 'Reconnecting' }}
+            </span>
+          </div>
+          <div class="vtx-server-status__row">
+            <span>Live rate</span>
+            <span class="vtx-num">{{ liveQPS() | number:'1.1-1' }} q/s</span>
+          </div>
+          <div class="vtx-server-status__row">
+            <span>Cache</span>
+            <span class="vtx-num">{{ cacheMB() | number:'1.1-1' }} MB</span>
+          </div>
+        </div>
+
+        <div class="vtx-sidebar__actions">
+          <button
+            type="button"
+            class="vtx-btn vtx-btn--compact"
+            (click)="theme.toggle()"
+            [attr.aria-label]="theme.dark() ? 'Switch to light theme' : 'Switch to dark theme'"
+          >
+            {{ theme.dark() ? 'Light theme' : 'Dark theme' }}
+          </button>
+          <button type="button" class="vtx-btn vtx-btn--compact vtx-btn--ghost" (click)="auth.logout()">
+            Sign out
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="vtx-main-wrap">
+      <header class="vtx-mobile-bar">
+        <button
+          type="button"
+          class="vtx-btn vtx-btn--compact"
+          [attr.aria-expanded]="mobileMenuOpen()"
+          aria-label="Open navigation"
+          (click)="mobileMenuOpen.set(!mobileMenuOpen())"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M2.5 4.5H13.5M2.5 8H13.5M2.5 11.5H13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span>Menu</span>
+        </button>
+        <div class="vtx-brand__id">
+          <svg class="vtx-brand__mark" width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="7.25" stroke="currentColor" stroke-width="1.5" stroke-dasharray="14 6" />
+            <circle cx="9" cy="9" r="3.75" stroke="currentColor" stroke-width="1.5" stroke-dasharray="9 4" />
+            <circle cx="9" cy="9" r="1.25" fill="currentColor" />
+          </svg>
+          <span class="vtx-brand__name">Vortex</span>
+        </div>
+        <button type="button" class="vtx-btn vtx-btn--compact" (click)="theme.toggle()">
+          {{ theme.dark() ? 'Light' : 'Dark' }}
+        </button>
+      </header>
+
+      <main class="vtx-content">
+        <router-outlet />
+      </main>
+    </div>
+  </div>
+} @else {
+  <router-outlet />
+}
+
+<vtx-toast
+  [message]="toast.message()"
+  [tone]="toast.tone()"
+  (dismissed)="toast.dismiss()"
+/>
