@@ -579,3 +579,29 @@ func (s *Server) handleSetBlockedServices(w http.ResponseWriter, r *http.Request
 		"blocked": s.deps.Filter.BlockedServices(),
 	})
 }
+
+func (s *Server) handleToggleBlockedService(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Blocked bool `json:"blocked"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	blockedList, err := s.deps.Filter.ToggleBlockedService(r.Context(), id, body.Blocked)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.deps.Cache != nil {
+		s.deps.Cache.Flush()
+	}
+	s.updateGauges()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service_id": id,
+		"is_blocked": body.Blocked,
+		"catalog":    filter.ServiceCatalog(),
+		"blocked":    blockedList,
+	})
+}

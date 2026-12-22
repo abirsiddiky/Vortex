@@ -126,6 +126,11 @@ type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
       background: var(--status-blocked-bg);
     }
 
+    .vtx-service-card--pending {
+      opacity: 0.72;
+      cursor: progress;
+    }
+
     .vtx-service-card__name {
       font-size: var(--text-sm);
       font-weight: 500;
@@ -463,13 +468,20 @@ type FilterTab = 'lists' | 'services' | 'rules' | 'rewrites';
               role="switch"
               class="vtx-service-card"
               [class.vtx-service-card--blocked]="isServiceBlocked(svc.id)"
+              [class.vtx-service-card--pending]="isServicePending(svc.id)"
               [attr.aria-checked]="isServiceBlocked(svc.id)"
-              [disabled]="savingServices()"
+              [disabled]="isServicePending(svc.id) || savingServices()"
               (click)="toggleService(svc)"
             >
               <div>
                 <div class="vtx-service-card__name">{{ svc.name }}</div>
-                <div class="vtx-service-card__meta">{{ svc.category }}, {{ svc.domain_count }} domains</div>
+                <div class="vtx-service-card__meta">
+                  @if (isServicePending(svc.id)) {
+                    Saving…
+                  } @else {
+                    {{ svc.category }}, {{ svc.domain_count }} domains
+                  }
+                </div>
               </div>
               <span class="vtx-switch" [class.vtx-switch--on]="isServiceBlocked(svc.id)" aria-hidden="true">
                 <span class="vtx-switch__thumb"></span>
@@ -597,6 +609,7 @@ export class FilteringComponent implements OnInit {
   readonly serviceCategory = signal<string>('all');
   readonly serviceSearch = signal('');
   readonly savingServices = signal(false);
+  readonly pendingServices = signal<Set<string>>(new Set());
 
   readonly lists = signal<Blocklist[]>([]);
   readonly catalog = signal<CatalogBlocklist[]>([]);
@@ -848,12 +861,53 @@ export class FilteringComponent implements OnInit {
     return this.blockedServices().has(id);
   }
 
+  isServicePending(id: string): boolean {
+    return this.pendingServices().has(id);
+  }
+
   toggleService(svc: ServiceDefinition): void {
-    const next = new Set(this.blockedServices());
-    const willBlock = !next.has(svc.id);
-    if (willBlock) next.add(svc.id);
-    else next.delete(svc.id);
-    this.saveServices(next, willBlock ? `Blocked ${svc.name}` : `Unblocked ${svc.name}`);
+    if (this.isServicePending(svc.id)) return;
+    const willBlock = !this.blockedServices().has(svc.id);
+
+    // Optimistic per-tile update: never blocks clicking other service tiles.
+    this.blockedServices.update((cur) => {
+      const next = new Set(cur);
+      if (willBlock) next.add(svc.id);
+      else next.delete(svc.id);
+      return next;
+    });
+    this.pendingServices.update((cur) => {
+      const next = new Set(cur);
+      next.add(svc.id);
+      return next;
+    });
+
+    this.api.toggleBlockedService(svc.id, willBlock).subscribe({
+      next: () => {
+        this.pendingServices.update((cur) => {
+          const next = new Set(cur);
+          next.delete(svc.id);
+          return next;
+        });
+        this.toast.show(willBlock ? `Blocked ${svc.name}` : `Unblocked ${svc.name}`);
+        this.api.getFilterStatus().subscribe((fs) => this.status.set(fs));
+      },
+      error: (err) => {
+        // Revert only this single tile on failure.
+        this.blockedServices.update((cur) => {
+          const next = new Set(cur);
+          if (willBlock) next.delete(svc.id);
+          else next.add(svc.id);
+          return next;
+        });
+        this.pendingServices.update((cur) => {
+          const next = new Set(cur);
+          next.delete(svc.id);
+          return next;
+        });
+        this.toast.error(err?.error?.error || `Could not update ${svc.name}.`);
+      },
+    });
   }
 
   clearAllServices(): void {

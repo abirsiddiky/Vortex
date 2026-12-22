@@ -137,6 +137,9 @@ export class ApiService {
   setBlockedServices(blocked: string[]) {
     return this.http.put<BlockedServicesState>(`${this.base}/filter/services`, { blocked });
   }
+  toggleBlockedService(id: string, blocked: boolean) {
+    return this.http.put<BlockedServicesState>(`${this.base}/filter/services/${encodeURIComponent(id)}`, { blocked });
+  }
   listDNSRewrites() {
     return this.http.get<DNSRewrite[]>(`${this.base}/filter/rewrites`);
   }

@@ -65,10 +65,13 @@ func New(deps Dependencies) *Server {
 	s.registerRoutes(mux)
 
 	s.http = &http.Server{
-		Addr:         deps.Config.API.Listen,
-		Handler:      s.corsMiddleware(mux),
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 60 * time.Second,
+		Addr:              deps.Config.API.Listen,
+		Handler:           s.corsMiddleware(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		// WriteTimeout MUST be 0 so long-lived WebSocket/SSE streams are never killed at 60s;
+		// individual WebSocket frames and outbound calls enforce their own deadlines.
+		WriteTimeout: 0,
 		IdleTimeout:  120 * time.Second,
 	}
 	return s
@@ -132,6 +135,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/filter/catalog/{id}", s.requireAdmin(s.handleSubscribeCatalog))
 	mux.HandleFunc("GET /api/v1/filter/services", s.requireAuth(s.handleGetBlockedServices))
 	mux.HandleFunc("PUT /api/v1/filter/services", s.requireAdmin(s.handleSetBlockedServices))
+	mux.HandleFunc("PUT /api/v1/filter/services/{id}", s.requireAdmin(s.handleToggleBlockedService))
+	mux.HandleFunc("PUT /api/v1/filtering/services/{id}", s.requireAdmin(s.handleToggleBlockedService))
 	mux.HandleFunc("GET /api/v1/filter/groups", s.requireAuth(s.handleListFilterGroups))
 	mux.HandleFunc("POST /api/v1/filter/groups", s.requireAdmin(s.handleCreateFilterGroup))
 	mux.HandleFunc("PUT /api/v1/filter/groups/{id}", s.requireAdmin(s.handleUpdateFilterGroup))

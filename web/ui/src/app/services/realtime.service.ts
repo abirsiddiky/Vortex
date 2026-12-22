@@ -10,6 +10,7 @@ export class RealtimeService {
   private ws: WebSocket | null = null;
   private sse: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private shouldRun = false;
 
@@ -28,16 +29,51 @@ export class RealtimeService {
 
   disconnect(): void {
     this.shouldRun = false;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearTimers();
     this.ws?.close();
     this.ws = null;
     this.sse?.close();
     this.sse = null;
     this.connected.set(false);
     this.transport.set('offline');
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+  }
+
+  private markConnected(mode: 'ws' | 'sse'): void {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+    this.connected.set(true);
+    this.transport.set(mode);
+  }
+
+  // Only show "Reconnecting" in the UI if disconnected for more than 2 seconds.
+  private scheduleDisconnectedState(): void {
+    if (this.disconnectGraceTimer) return;
+    this.disconnectGraceTimer = setTimeout(() => {
+      this.disconnectGraceTimer = null;
+      if (this.transport() === 'offline' || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        this.connected.set(false);
+        this.transport.set('offline');
+      }
+    }, 2000);
+  }
+
+  private backoffWithJitter(attempt: number): number {
+    const base = Math.min(500 * Math.pow(2, Math.max(0, attempt - 1)), 15000);
+    const jitter = base * (0.75 + Math.random() * 0.5);
+    return Math.round(jitter);
   }
 
   private openWebSocket(token: string): void {
@@ -49,8 +85,7 @@ export class RealtimeService {
 
     socket.onopen = () => {
       this.reconnectAttempt = 0;
-      this.connected.set(true);
-      this.transport.set('ws');
+      this.markConnected('ws');
     };
 
     socket.onmessage = (evt) => {
@@ -71,15 +106,18 @@ export class RealtimeService {
     };
 
     socket.onclose = () => {
-      this.connected.set(false);
-      this.transport.set('offline');
-      if (!this.shouldRun) return;
+      if (!this.shouldRun) {
+        this.connected.set(false);
+        this.transport.set('offline');
+        return;
+      }
+      this.scheduleDisconnectedState();
       this.reconnectAttempt++;
-      if (this.reconnectAttempt >= 3) {
+      if (this.reconnectAttempt >= 4) {
         this.openSSEFallback(token);
         return;
       }
-      const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempt), 15000);
+      const delay = this.backoffWithJitter(this.reconnectAttempt);
       this.reconnectTimer = setTimeout(() => {
         const cur = this.auth.token();
         if (cur && this.shouldRun) this.openWebSocket(cur);
@@ -92,8 +130,7 @@ export class RealtimeService {
     const es = new EventSource(`/api/v1/events?token=${encodeURIComponent(token)}`);
     this.sse = es;
     es.onopen = () => {
-      this.connected.set(true);
-      this.transport.set('sse');
+      this.markConnected('sse');
     };
     es.addEventListener('query', (evt: MessageEvent) => {
       try {
@@ -102,8 +139,7 @@ export class RealtimeService {
     });
     es.onerror = () => {
       es.close();
-      this.connected.set(false);
-      this.transport.set('offline');
+      this.scheduleDisconnectedState();
       if (this.shouldRun) {
         this.reconnectTimer = setTimeout(() => {
           const cur = this.auth.token();

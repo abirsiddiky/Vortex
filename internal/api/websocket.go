@@ -11,17 +11,30 @@ import (
 	"nhooyr.io/websocket/wsjson"
 )
 
+const (
+	wsOutboundBufSize = 128
+	wsWriteTimeout    = 5 * time.Second
+	wsPingInterval    = 25 * time.Second
+	wsPingTimeout     = 10 * time.Second
+)
+
 type wsEnvelope struct {
 	Type string `json:"type"` // "query" or "summary"
 	Data any    `json:"data"`
 }
 
 // handleWebSocket streams realtime query events and 1-second stats summaries over WebSocket.
+// Each client gets its own buffered outbound channel, dedicated writer goroutine with write
+// deadlines, and ping/pong keepalive so slow clients or filter reloads never block or drop healthy sockets.
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.authenticateRequest(r); err != nil {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
+	// Clear any inherited server write deadline before WebSocket upgrade.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // CORS origin checked by API layer / token auth
 	})
@@ -33,7 +46,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	// Drain client frames so close frames & pings are processed cleanly.
+	// Drain client frames so close frames & pongs are processed cleanly.
 	go func() {
 		defer cancel()
 		for {
@@ -43,13 +56,58 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	sub, unsub := s.deps.Stats.Subscribe()
-	defer unsub()
+	// Dedicated per-client buffered channel & single writer goroutine.
+	outCh := make(chan wsEnvelope, wsOutboundBufSize)
+	enqueue := func(env wsEnvelope) bool {
+		select {
+		case outCh <- env:
+			return true
+		default:
+			// Slow client: drop oldest queued query event to keep summary & live frames fresh.
+			select {
+			case <-outCh:
+			default:
+			}
+			select {
+			case outCh <- env:
+				return true
+			default:
+				return false
+			}
+		}
+	}
 
-	sendSummary := func() error {
-		writeCtx, wCancel := context.WithTimeout(ctx, 3*time.Second)
-		defer wCancel()
-		return wsjson.Write(writeCtx, conn, wsEnvelope{
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		defer cancel()
+		pingTicker := time.NewTicker(wsPingInterval)
+		defer pingTicker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case env := <-outCh:
+				writeCtx, wCancel := context.WithTimeout(ctx, wsWriteTimeout)
+				err := wsjson.Write(writeCtx, conn, env)
+				wCancel()
+				if err != nil {
+					return
+				}
+			case <-pingTicker.C:
+				pingCtx, pCancel := context.WithTimeout(ctx, wsPingTimeout)
+				err := conn.Ping(pingCtx)
+				pCancel()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	buildSummary := func() wsEnvelope {
+		return wsEnvelope{
 			Type: "summary",
 			Data: map[string]any{
 				"summary":      s.deps.Stats.Summary(),
@@ -59,13 +117,14 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				"filter_rules": s.deps.Filter.RuleCount(),
 				"zones":        s.deps.Authority.ZoneCount(),
 			},
-		})
+		}
 	}
 
+	sub, unsub := s.deps.Stats.Subscribe()
+	defer unsub()
+
 	// Send immediate initial summary snapshot upon connect.
-	if err := sendSummary(); err != nil {
-		return
-	}
+	enqueue(buildSummary())
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -73,18 +132,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			<-writerDone
 			return
 		case ev := <-sub:
-			writeCtx, wCancel := context.WithTimeout(ctx, 2*time.Second)
-			err := wsjson.Write(writeCtx, conn, wsEnvelope{Type: "query", Data: ev})
-			wCancel()
-			if err != nil {
-				return
-			}
+			enqueue(wsEnvelope{Type: "query", Data: ev})
 		case <-ticker.C:
-			if err := sendSummary(); err != nil {
-				return
-			}
+			enqueue(buildSummary())
 		}
 	}
 }
@@ -95,6 +148,9 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")

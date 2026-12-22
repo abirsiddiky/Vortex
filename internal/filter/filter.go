@@ -182,14 +182,24 @@ type RefreshSummary struct {
 	Results   []ListRefreshResult `json:"results"`
 }
 
+// servicesOverlay is a small, immutable compiled overlay for globally blocked services.
+// Swapped atomically via Engine.globalSvc so service toggles never touch the 1.29M-rule snapshot.
+type servicesOverlay struct {
+	sets        map[string]*DomainSet
+	ids         []string
+	domainTotal int
+}
+
 // Engine evaluates DNS queries against blocklists, allowlists, Adblock modifiers,
 // lightweight DNS rewrites, regexes, safe search, parental categories, per-client policies,
 // CNAME cloaking, and HTTPS SVCB hints.
 type Engine struct {
-	snap   atomic.Pointer[snapshot]
-	store  store.ConfigStore
-	logger *slog.Logger
-	cfg    atomic.Pointer[config.FilterConfig]
+	snap      atomic.Pointer[snapshot]
+	globalSvc atomic.Pointer[servicesOverlay]
+	svcMu     sync.Mutex // serializes only tiny SQLite service-toggle mutations, never touches snap
+	store     store.ConfigStore
+	logger    *slog.Logger
+	cfg       atomic.Pointer[config.FilterConfig]
 
 	dialMu    sync.RWMutex
 	dialCtxFn DialContextFunc
@@ -230,6 +240,7 @@ func New(cfg config.FilterConfig, st store.ConfigStore, logger *slog.Logger) *En
 	}
 	e.cfg.Store(&cfg)
 	e.snap.Store(e.buildEmptySnapshot(cfg))
+	e.globalSvc.Store(&servicesOverlay{})
 	return e
 }
 
@@ -736,8 +747,12 @@ func (e *Engine) Reload(ctx context.Context) error {
 		}
 	}
 
-	svcDomainTotal := 0
-	s.globalBlockedServices, s.globalServiceIDs, svcDomainTotal = compileServiceSets(globalServiceList)
+	svcSets, svcIDs, svcDomainTotal := compileServiceSets(globalServiceList)
+	e.globalSvc.Store(&servicesOverlay{
+		sets:        svcSets,
+		ids:         svcIDs,
+		domainTotal: svcDomainTotal,
+	})
 
 	for _, p := range policies {
 		customKey := computeCustomUpstreamsKey(p.CustomUpstreams)
@@ -777,7 +792,7 @@ func (e *Engine) Reload(ctx context.Context) error {
 		}
 	}
 
-	total := svcDomainTotal
+	total := 0
 	for _, gr := range s.groups {
 		total += gr.blockSuffix.Len() + gr.blockExact.Len() + len(gr.blockRegex)
 	}
@@ -788,18 +803,29 @@ func (e *Engine) Reload(ctx context.Context) error {
 
 // BlockedServices returns the currently active globally blocked service IDs.
 func (e *Engine) BlockedServices() []string {
-	s := e.snap.Load()
-	if s == nil || len(s.globalServiceIDs) == 0 {
+	ov := e.globalSvc.Load()
+	if ov == nil || len(ov.ids) == 0 {
 		return []string{}
 	}
-	out := make([]string, len(s.globalServiceIDs))
-	copy(out, s.globalServiceIDs)
+	out := make([]string, len(ov.ids))
+	copy(out, ov.ids)
 	return out
 }
 
-// SetBlockedServices persists and hot-reloads the globally blocked service IDs.
+func (e *Engine) globalServiceSets() map[string]*DomainSet {
+	if ov := e.globalSvc.Load(); ov != nil {
+		return ov.sets
+	}
+	return nil
+}
+
+// SetBlockedServices persists and atomically swaps ONLY the small blocked-services overlay
+// in microseconds without rebuilding the compiled blocklist snapshot.
 func (e *Engine) SetBlockedServices(ctx context.Context, ids []string) error {
-	_, normalized, _ := compileServiceSets(ids)
+	e.svcMu.Lock()
+	defer e.svcMu.Unlock()
+
+	sets, normalized, domTotal := compileServiceSets(ids)
 	if normalized == nil {
 		normalized = []string{}
 	}
@@ -811,23 +837,64 @@ func (e *Engine) SetBlockedServices(ctx context.Context, ids []string) error {
 		if err := e.store.SetSetting(ctx, SettingBlockedServices, string(raw)); err != nil {
 			return err
 		}
-		return e.Reload(ctx)
 	}
-	// In-memory mode (tests without store): clone current snapshot with updated services.
-	cur := e.snap.Load()
-	if cur == nil {
-		cur = e.buildEmptySnapshot(*e.cfg.Load())
-	}
-	next := *cur
-	var domTotal int
-	next.globalBlockedServices, next.globalServiceIDs, domTotal = compileServiceSets(normalized)
-	total := domTotal
-	for _, gr := range next.groups {
-		total += gr.blockSuffix.Len() + gr.blockExact.Len() + len(gr.blockRegex)
-	}
-	next.totalRules = total
-	e.snap.Store(&next)
+	e.globalSvc.Store(&servicesOverlay{
+		sets:        sets,
+		ids:         normalized,
+		domainTotal: domTotal,
+	})
 	return nil
+}
+
+// ToggleBlockedService idempotently blocks or unblocks a single service ID, swapping ONLY
+// the incremental services overlay in microseconds without touching the blocklist index.
+func (e *Engine) ToggleBlockedService(ctx context.Context, serviceID string, blocked bool) ([]string, error) {
+	id := strings.ToLower(strings.TrimSpace(serviceID))
+	if _, ok := serviceIndex[id]; !ok {
+		return nil, fmt.Errorf("unknown service %q", serviceID)
+	}
+
+	e.svcMu.Lock()
+	defer e.svcMu.Unlock()
+
+	cur := e.globalSvc.Load()
+	nextSet := make(map[string]struct{}, 16)
+	if cur != nil {
+		for _, existing := range cur.ids {
+			nextSet[existing] = struct{}{}
+		}
+	}
+	if blocked {
+		nextSet[id] = struct{}{}
+	} else {
+		delete(nextSet, id)
+	}
+	nextIDs := make([]string, 0, len(nextSet))
+	for k := range nextSet {
+		nextIDs = append(nextIDs, k)
+	}
+
+	sets, normalized, domTotal := compileServiceSets(nextIDs)
+	if normalized == nil {
+		normalized = []string{}
+	}
+	if e.store != nil {
+		raw, err := json.Marshal(normalized)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.store.SetSetting(ctx, SettingBlockedServices, string(raw)); err != nil {
+			return nil, err
+		}
+	}
+	e.globalSvc.Store(&servicesOverlay{
+		sets:        sets,
+		ids:         normalized,
+		domainTotal: domTotal,
+	})
+	out := make([]string, len(normalized))
+	copy(out, normalized)
+	return out, nil
 }
 
 // LoadInMemory directly installs block/allow domains into Default group 0 (for tests, benchmarks, or standalone mode).
@@ -1413,7 +1480,7 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 		if dec, matched := checkParental(s, policy, domain, blockMode); matched {
 			return dec
 		}
-		if dec, matched := checkBlockedServices(s.globalBlockedServices, nil, domain, blockMode); matched {
+		if dec, matched := checkBlockedServices(e.globalServiceSets(), nil, domain, blockMode); matched {
 			return dec
 		}
 		if gr != nil {
@@ -1454,7 +1521,7 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 	if dec, matched := checkParental(s, policy, domain, blockMode); matched {
 		return dec
 	}
-	if dec, matched := checkBlockedServices(s.globalBlockedServices, clientServices, domain, blockMode); matched {
+	if dec, matched := checkBlockedServices(e.globalServiceSets(), clientServices, domain, blockMode); matched {
 		return dec
 	}
 
@@ -1645,7 +1712,7 @@ func (e *Engine) IsAllowedBytesForClient(domain []byte, clientIP netip.Addr, cli
 		if gr != nil && groupAllowsBytes(gr, domain) {
 			return true
 		}
-		if parentalBlocksBytes(s, nil, domain) || servicesBlockBytes(s.globalBlockedServices, nil, domain) {
+		if parentalBlocksBytes(s, nil, domain) || servicesBlockBytes(e.globalServiceSets(), nil, domain) {
 			return false
 		}
 		if gr != nil && groupBlocksBytes(gr, domain) {
@@ -1671,7 +1738,7 @@ func (e *Engine) IsAllowedBytesForClient(domain []byte, clientIP netip.Addr, cli
 	}
 
 	// 3. Parental categories & Blocked Services
-	if parentalBlocksBytes(s, policy, domain) || servicesBlockBytes(s.globalBlockedServices, clientServices, domain) {
+	if parentalBlocksBytes(s, policy, domain) || servicesBlockBytes(e.globalServiceSets(), clientServices, domain) {
 		return false
 	}
 
@@ -1898,12 +1965,16 @@ func (e *Engine) BuildBlockResponse(req *dns.Msg, dec Decision) *dns.Msg {
 	return resp
 }
 
-// RuleCount returns the number of active blocking rules loaded into memory.
+// RuleCount returns the number of active blocking rules loaded into memory (blocklists + services overlay).
 func (e *Engine) RuleCount() int {
+	total := 0
 	if s := e.snap.Load(); s != nil {
-		return s.totalRules
+		total += s.totalRules
 	}
-	return 0
+	if ov := e.globalSvc.Load(); ov != nil {
+		total += ov.domainTotal
+	}
+	return total
 }
 
 // MemoryBytes returns the approximate RAM footprint of the compiled blocklist sets across all groups.
