@@ -1,0 +1,49 @@
+# Go build artifacts & binaries
+/vortex
+/vortex.exe
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+coverage.txt
+coverage.html
+
+# Databases, runtime data & logs
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# Secrets, certificates, keys & real local configs
+.env
+.env.*
+*.pem
+*.key
+*.crt
+vortex.yaml
+install-manifest
+
+# Angular / Node
+web/ui/node_modules/
+web/ui/dist/
+web/ui/.angular/
+npm-debug.log*
+
+# Reference source trees (never commit)
+AdGuardHome-master/
+DnsServer-master/
+pdns-master/
+pi-hole-master/
+dns-ref/
+
+# OS & IDE junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

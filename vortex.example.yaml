@@ -1,0 +1,294 @@
+# Vortex DNS Server Configuration
+# Default path: /etc/vortex/vortex.yaml
+# Any field can be overridden via environment variables prefixed with VORTEX_
+# (e.g. VORTEX_DNS_LISTEN_UDP=":5353", VORTEX_API_JWT_SECRET="...", VORTEX_STORAGE_DSN="vortex.db")
+
+# General node settings
+node:
+  # Unique node identifier within a cluster (defaults to hostname if empty)
+  id: "vortex-primary-1"
+  # Human-readable node name shown in the dashboard
+  name: "Primary DNS"
+  # Log level: debug, info, warn, error
+  log_level: "info"
+  # Log format: json or text
+  log_format: "json"
+
+# DNS listener configuration
+dns:
+  # UDP listen address (set to ":53" in production)
+  listen_udp: ":5353"
+  # TCP listen address (used for large responses, AXFR/IXFR, fallback)
+  listen_tcp: ":5353"
+  # Optional public FQDN of this DNS server (enables DoT/DoQ/DoH SNI & Host subdomain ClientID extraction, e.g. laptop-1.dns.example.com)
+  server_name: ""
+  # Number of SO_REUSEPORT UDP listeners on Linux (0 = runtime.NumCPU())
+  udp_listeners: 0
+  # Worker pool size for concurrent DNS query processing (0 = runtime.NumCPU() * 4)
+  workers: 0
+  # Max concurrent in-flight queries before backpressure kicks in
+  max_inflight: 65536
+  # Read/write timeouts for DNS sockets
+  read_timeout: "5s"
+  write_timeout: "5s"
+  # Enable DNS-over-TLS (DoT, RFC 7858)
+  dot:
+    enabled: false
+    listen: ":853"
+    cert_file: ""
+    key_file: ""
+  # Enable DNS-over-HTTPS (DoH, RFC 8484)
+  doh:
+    enabled: false
+    listen: ":443"
+    path: "/dns-query"
+    cert_file: ""
+    key_file: ""
+  # Enable DNS-over-QUIC (DoQ, RFC 9250)
+  doq:
+    enabled: false
+    listen: ":853"
+    cert_file: ""
+    key_file: ""
+
+# Storage backend configuration
+storage:
+  # Storage driver: sqlite (default; interface allows postgres/mysql plugins)
+  driver: "sqlite"
+  # SQLite database path or DSN
+  dsn: "./data/vortex.db"
+  # Max open connections (SQLite WAL works best with 1 writer or small pool)
+  max_open_conns: 4
+
+# Sharded in-memory DNS cache
+cache:
+  # Enable response caching
+  enabled: true
+  # Approximate maximum memory budget in megabytes across all 256 RRset cache shards
+  max_memory_mb: 128
+  # Enable zero-allocation sharded wire-bytes packet cache (non-blocking TryRLock + FIFO eviction)
+  packet_cache_enabled: true
+  # Approximate maximum memory budget in megabytes across all 256 wire packet cache shards
+  packet_cache_max_memory_mb: 64
+  # Minimum TTL floor in seconds (0 = respect upstream TTL)
+  min_ttl: 0
+  # Maximum TTL cap in seconds
+  max_ttl: 86400
+  # Negative caching (NXDOMAIN / NODATA per RFC 2308)
+  negative_ttl: 300
+  # Resolution failure caching (RFC 9520 SERVFAIL/timeout cap <= 300s; never overwrites valid or stale entries)
+  failure_ttl: 30
+  # Prefetch hot domains when remaining TTL drops below this percentage (0.0-0.5)
+  prefetch_threshold: 0.15
+  # Minimum hit count required before a record is eligible for background prefetch
+  prefetch_min_hits: 3
+  # Serve stale records (RFC 8767) if upstreams are temporarily unreachable
+  serve_stale: true
+  # Maximum stale age in seconds
+  stale_max_age: 86400
+
+# Recursive & forwarding resolver
+resolver:
+  # Mode: "forward" (forward to configured upstreams) or "recursive" (resolve from root hints)
+  mode: "forward"
+  # Upstream selection strategy: "fastest", "parallel", "failover", "round_robin"
+  strategy: "fastest"
+  # Upstream servers (supports udp://, tcp://, tls://, https://, quic://, and inline [/domain1/domain2/]upstream syntax)
+  upstreams:
+    - address: "https://1.1.1.1/dns-query"
+      name: "Cloudflare DoH"
+      bootstrap_ip: "1.1.1.1"
+    - address: "tls://1.0.0.1:853"
+      name: "Cloudflare DoT"
+      bootstrap_ip: "1.0.0.1"
+    - address: "https://8.8.8.8/dns-query"
+      name: "Google DoH"
+      bootstrap_ip: "8.8.8.8"
+    - address: "udp://9.9.9.9:53"
+      name: "Quad9 UDP"
+  # Fallback upstreams automatically queried if all primary upstreams fail or return SERVFAIL
+  fallback_upstreams: []
+    # - address: "https://dns.quad9.net/dns-query"
+    #   name: "Quad9 DoH Fallback"
+  # Structured per-domain conditional upstreams with longest-suffix routing and priority tiers
+  # (lower priority value is tried first; equal-priority servers in a tier race concurrently)
+  conditional_upstreams: []
+    # - domains: ["corp.local", "lan"]
+    #   priority: 10
+    #   fallback: false
+    #   upstreams:
+    #     - address: "udp://10.0.0.1:53"
+    #       name: "Corp Primary DC"
+    #       priority: 10
+    #     - address: "udp://10.0.0.2:53"
+    #       name: "Corp Secondary DC"
+    #       priority: 20
+  # IP-literal bootstrap DNS servers used in parallel (after local hosts file) to resolve hostname-based DoH/DoT/DoQ upstreams
+  bootstrap_dns:
+    - "1.1.1.1:53"
+    - "8.8.8.8:53"
+    - "9.9.9.9:53"
+  # Per-upstream query timeout
+  timeout: "3s"
+  # Periodic health check interval
+  health_check_interval: "30s"
+  # Enable EDNS0 (RFC 6891) with 1232-byte UDP payload (DNS Flag Day 2020)
+  edns0_udp_size: 1232
+  # Optional EDNS Client Subnet (RFC 7871) forwarding
+  ecs_enabled: false
+  ecs_ipv4_prefix: 24
+  ecs_ipv6_prefix: 56
+  # Enable DNSSEC validation (sets DO bit and verifies RRSIG/AD)
+  dnssec_validate: true
+  # Enable 0x20 bit encoding randomization for spoof resistance
+  use_0x20: true
+  # Enable QNAME minimization (RFC 9156) in recursive mode
+  qname_minimization: true
+  # Maximum CNAME/referral recursion depth
+  max_depth: 16
+  # Maximum cached recursive NS/delegation entries (PARENT_NS vs CHILD_NS + glue)
+  ns_cache_max_entries: 16384
+  # Consecutive timeouts/errors before an authoritative IP is temporarily throttled (root is never throttled)
+  server_down_max_fails: 5
+
+# Authoritative DNS engine
+authority:
+  # Enable authoritative zone serving
+  enabled: true
+  # Serve RFC 6303 private reverse zones and RFC 6761/7686 local zones (localhost., invalid., onion.) when no user zone matches
+  local_zones_enabled: true
+  # Allow zone transfers (AXFR/IXFR) to these CIDRs by default
+  default_allow_transfer:
+    - "127.0.0.1/32"
+    - "::1/128"
+  # Allow incoming NOTIFY from these CIDRs for secondary zones
+  allow_notify_from:
+    - "127.0.0.1/32"
+    - "::1/128"
+  # Enable pre-computed incremental DNSSEC signing (ECDSA P-256) for zones with dnssec_enabled=true
+  dnssec_enabled: true
+  # RRSIG validity duration (background refresh automatically re-signs in the final 1/3 window)
+  dnssec_sig_validity: "720h"
+  # Authenticated denial-of-existence proof mode: "nsec" (RFC 4034) or "nsec3" (RFC 5155)
+  dnssec_proof_mode: "nsec"
+  # NSEC3 additional hash iterations (RFC 9276 recommends 0; max 100)
+  dnssec_nsec3_iterations: 0
+  # Optional hex-encoded NSEC3 salt (RFC 9276 recommends empty "")
+  dnssec_nsec3_salt: ""
+  # Optional static RFC 8945 TSIG shared secrets for AXFR/IXFR/NOTIFY (also manageable via /api/v1/tsig-keys)
+  tsig_keys: []
+    # - name: "xfr-key.example.com."
+    #   algorithm: "hmac-sha256."
+    #   secret: "BASE64_ENCODED_SECRET"
+  # Split-horizon views (matched in order by client CIDR)
+  views: []
+    # - name: "internal"
+    #   cidrs: ["10.0.0.0/8", "192.168.0.0/16"]
+    # - name: "external"
+    #   cidrs: ["0.0.0.0/0", "::/0"]
+
+# Filtering / Ad-blocking engine
+filter:
+  # Enable domain filtering
+  enabled: true
+  # Default response mode for blocked queries: "zero_ip", "nxdomain", "refused", "custom_ip"
+  block_mode: "zero_ip"
+  # Used when block_mode is "custom_ip"
+  custom_block_ipv4: "0.0.0.0"
+  custom_block_ipv6: "::"
+  # TTL of synthetic blocked responses in seconds
+  block_ttl: 60
+  # Check CNAME targets and HTTPS/SVCB TargetName + ipv4hint/ipv6hint parameters in upstream responses
+  cname_cloaking: true
+  # Auto-update interval for remote blocklist subscriptions (uses ±15% jitter, ETag/If-Modified-Since/SHA-256, HTML/binary rejection & bootstrap-DNS self-block bypass)
+  update_interval: "24h"
+  # Enforce Safe Search for Google, Bing, YouTube, DuckDuckGo
+  safe_search: false
+  # Parental control categories (adult, gambling, social, gaming)
+  parental_categories: []
+  # Initial blocklist subscriptions (managed via DB/API once started)
+  default_lists:
+    - name: "StevenBlack Unified Hosts"
+      url: "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+      format: "hosts"
+      enabled: false
+    - name: "OISD Small"
+      url: "https://small.oisd.nl/domainswild"
+      format: "domains"
+      enabled: false
+
+# Security controls
+security:
+  # Allow/deny client ACLs (empty allow_cidrs permits all clients except deny_cidrs)
+  allow_cidrs: []
+  deny_cidrs: []
+  # Per-client IP query rate limit (queries per second; 0 = unlimited)
+  rate_limit_qps: 100
+  rate_limit_burst: 250
+  # Response Rate Limiting (RRL) against DNS amplification attacks
+  rrl_enabled: true
+  rrl_responses_per_sec: 20
+  rrl_slip: 2
+  # Block upstream responses resolving public domains to private RFC1918/ULA IPs
+  dns_rebinding_protection: true
+  # Domains exempt from DNS rebinding checks
+  rebinding_allow_domains:
+    - "local"
+    - "lan"
+    - "home.arpa"
+  # Refuse ANY queries over UDP to prevent amplification abuse
+  refuse_any_udp: true
+
+# Statistics & query log
+stats:
+  # Ring buffer size for in-memory live query log (populated off-hot-path by the channel stats aggregator)
+  query_log_size: 50000
+  # Dedicated WAL-mode SQLite file for persistent query history (kept separate from vortex.db; set "" to disable)
+  query_log_db_path: "./data/querylog.db"
+  # Retention window in days for persistent querylog.db rows (pruned hourly in 50,000-row chunks)
+  query_log_retention_days: 7
+  # Retention window in days for persisted 1m, 1h, and 1d time-series rollups
+  retention_days: 30
+  # Enable Prometheus /metrics endpoint on API server (includes vortex_stats_dropped_events_total)
+  prometheus_enabled: true
+
+# REST API & embedded Web UI
+api:
+  enabled: true
+  listen: ":8080"
+  # TLS settings for Web UI & REST API
+  tls:
+    enabled: false
+    cert_file: ""
+    key_file: ""
+    # Automatic Let's Encrypt certificate via ACME
+    autocert: false
+    autocert_domains: []
+    autocert_cache_dir: "./data/autocert"
+  # Secret key for signing JWTs (auto-generated and persisted if empty)
+  jwt_secret: ""
+  # JWT token lifetime
+  jwt_ttl: "24h"
+  # Default admin credentials created on first boot if no users exist
+  default_admin_user: "admin"
+  default_admin_password: "vortex-change-me"
+  # Allowed CORS origins for standalone UI development
+  cors_origins:
+    - "http://localhost:4200"
+
+# Clustering & replication (PowerDNS-style primary -> replica sync)
+cluster:
+  # Enable clustering
+  enabled: false
+  # Role: "primary" or "replica"
+  role: "primary"
+  # Shared HMAC-SHA256 secret used to sign replication requests & node heartbeats
+  shared_secret: "change-this-cluster-secret"
+  # Advertised HTTPS/HTTP URL of this node
+  advertise_url: "http://127.0.0.1:8080"
+  # Primary node URL (required when role is "replica")
+  primary_url: ""
+  # Sync interval on replicas
+  sync_interval: "15s"
+  # Heartbeat timeout before primary marks a replica degraded/offline
+  heartbeat_timeout: "45s"
