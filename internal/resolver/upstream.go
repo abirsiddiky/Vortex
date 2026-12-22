@@ -24,15 +24,17 @@ import (
 
 // UpstreamStats holds runtime health and performance metrics for a single upstream.
 type UpstreamStats struct {
-	Name       string  `json:"name"`
-	Address    string  `json:"address"`
-	Protocol   string  `json:"protocol"`
-	Healthy    bool    `json:"healthy"`
-	AvgRTTMs   float64 `json:"avg_rtt_ms"`
-	Queries    uint64  `json:"queries"`
-	Errors     uint64  `json:"errors"`
-	LastError  string  `json:"last_error,omitempty"`
-	LastCheck  string  `json:"last_check,omitempty"`
+	Name      string  `json:"name"`
+	Address   string  `json:"address"`
+	Protocol  string  `json:"protocol"`
+	Healthy   bool    `json:"healthy"`
+	AvgRTTMs  float64 `json:"avg_rtt_ms"`
+	Queries   uint64  `json:"queries"`
+	Won       uint64  `json:"won"`
+	Cancelled uint64  `json:"cancelled"`
+	Errors    uint64  `json:"errors"`
+	LastError string  `json:"last_error,omitempty"`
+	LastCheck string  `json:"last_check,omitempty"`
 }
 
 // Upstream represents a single configured upstream DNS server supporting
@@ -64,6 +66,8 @@ type Upstream struct {
 	healthy     atomic.Bool
 	ewmaMicros  atomic.Int64 // exponentially weighted moving average RTT in microseconds
 	queries     atomic.Uint64
+	won         atomic.Uint64
+	cancelled   atomic.Uint64
 	errCount    atomic.Uint64
 	consecFails atomic.Int32
 
@@ -317,6 +321,11 @@ func (u *Upstream) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, time.D
 
 	rtt := time.Since(start)
 	if err != nil || resp == nil {
+		// If cancelled by our own parallel race winner, count separately — never as an error or health failure!
+		if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+			u.cancelled.Add(1)
+			return nil, rtt, context.Canceled
+		}
 		u.recordFailure(err)
 		if u.needsBootstrap && u.bootstrap != nil {
 			u.bootstrap.Invalidate(u.dialHost)
@@ -326,9 +335,29 @@ func (u *Upstream) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, time.D
 		}
 		return nil, rtt, err
 	}
+	// Slower UDP response arrived after the parallel race already won and cancelled ctx.
+	if ctx.Err() == context.Canceled {
+		u.cancelled.Add(1)
+		return nil, rtt, context.Canceled
+	}
+
+	if resp.Rcode == dns.RcodeServerFailure {
+		// SERVFAIL is a real upstream error (count in Errors without degrading healthy on a single bad domain).
+		u.errCount.Add(1)
+		u.mu.Lock()
+		u.lastError = "upstream returned SERVFAIL"
+		u.lastCheck = time.Now().UTC()
+		u.mu.Unlock()
+		return resp, rtt, nil
+	}
 
 	u.recordSuccess(rtt)
 	return resp, rtt, nil
+}
+
+// RecordWin increments the count of queries where this upstream delivered the winning answer.
+func (u *Upstream) RecordWin() {
+	u.won.Add(1)
 }
 
 func (u *Upstream) exchangeDoH(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
@@ -580,6 +609,8 @@ func (u *Upstream) Stats() UpstreamStats {
 		Healthy:   u.healthy.Load(),
 		AvgRTTMs:  float64(u.ewmaMicros.Load()) / 1000.0,
 		Queries:   u.queries.Load(),
+		Won:       u.won.Load(),
+		Cancelled: u.cancelled.Load(),
 		Errors:    u.errCount.Load(),
 		LastError: lastErr,
 		LastCheck: lastCheck,

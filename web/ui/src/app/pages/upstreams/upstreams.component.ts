@@ -75,6 +75,7 @@ import { StatusChipComponent } from '../../shared/status-chip.component';
                 <th>Health</th>
                 <th class="vtx-table__num">Response time</th>
                 <th class="vtx-table__num">Queries</th>
+                <th class="vtx-table__num">Won</th>
                 <th class="vtx-table__num">Errors</th>
               </tr>
             </thead>
@@ -94,6 +95,12 @@ import { StatusChipComponent } from '../../shared/status-chip.component';
                     </span>
                   </td>
                   <td data-label="Queries" class="vtx-table__num">{{ u.queries | number }}</td>
+                  <td data-label="Won" class="vtx-table__num">
+                    {{ (u.won ?? 0) | number }}
+                    @if ((u.cancelled ?? 0) > 0) {
+                      <div class="vtx-secondary" style="font-size:11px;">{{ u.cancelled | number }} lost race</div>
+                    }
+                  </td>
                   <td data-label="Errors" class="vtx-table__num">{{ u.errors | number }}</td>
                 </tr>
               }

@@ -561,6 +561,9 @@ func (r *Resolver) forwardSequential(ctx context.Context, req *dns.Msg, ups []*U
 				}
 			}
 			r.throttle.ClearIP(u.dialAddr)
+			if resp.Rcode != dns.RcodeServerFailure {
+				u.RecordWin()
+			}
 			return resp, u.name, nil
 		}
 		r.throttle.RecordFailure(u.dialAddr, qname, qtype, ThrottleTimeout, false, isSole, time.Now())
@@ -574,6 +577,7 @@ func (r *Resolver) forwardSequential(ctx context.Context, req *dns.Msg, ups []*U
 
 func (r *Resolver) forwardParallel(ctx context.Context, req *dns.Msg, ups []*Upstream) (*dns.Msg, string, error) {
 	type outcome struct {
+		up   *Upstream
 		resp *dns.Msg
 		name string
 		err  error
@@ -587,7 +591,7 @@ func (r *Resolver) forwardParallel(ctx context.Context, req *dns.Msg, ups []*Ups
 		qCopy := req.Copy()
 		go func() {
 			resp, _, err := up.Exchange(raceCtx, qCopy)
-			ch <- outcome{resp: resp, name: up.name, err: err}
+			ch <- outcome{up: up, resp: resp, name: up.name, err: err}
 		}()
 	}
 
@@ -598,6 +602,7 @@ func (r *Resolver) forwardParallel(ctx context.Context, req *dns.Msg, ups []*Ups
 			return nil, "", ctx.Err()
 		case res := <-ch:
 			if res.err == nil && res.resp != nil && res.resp.Rcode != dns.RcodeServerFailure {
+				res.up.RecordWin()
 				return res.resp, res.name, nil
 			}
 			if res.err != nil {

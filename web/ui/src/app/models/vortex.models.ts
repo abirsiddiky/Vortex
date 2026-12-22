@@ -76,6 +76,8 @@ export interface UpstreamStats {
   healthy: boolean;
   avg_rtt_ms: number;
   queries: number;
+  won?: number;
+  cancelled?: number;
   errors: number;
   last_error?: string;
   last_check?: string;
