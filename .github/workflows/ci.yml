@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go-test:
+    name: Go Vet & Race Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go unit tests with race detector
+        run: go test -race -count=1 ./...
+
+  shell-lint:
+    name: POSIX ShellCheck & Bashism Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck and devscripts (checkbashisms)
+        run: sudo apt-get update && sudo apt-get install -y shellcheck devscripts dash
+
+      - name: Run shellcheck -s sh
+        run: shellcheck -s sh install/install.sh install/uninstall.sh
+
+      - name: Run checkbashisms
+        run: checkbashisms -f -p install/install.sh install/uninstall.sh
+
+      - name: Syntax check with dash
+        run: dash -n install/install.sh && dash -n install/uninstall.sh
+
+  build-matrix:
+    name: Cross-Compile Matrix (${{ matrix.goos }}/${{ matrix.arch_name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            goarm: ""
+            arch_name: amd64
+          - goos: linux
+            goarch: arm64
+            goarm: ""
+            arch_name: arm64
+          - goos: linux
+            goarch: arm
+            goarm: "7"
+            arch_name: armv7
+          - goos: freebsd
+            goarch: amd64
+            goarm: ""
+            arch_name: amd64
+          - goos: freebsd
+            goarch: arm64
+            goarm: ""
+            arch_name: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build static binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+        run: go build -trimpath -ldflags "-s -w" -o "vortex_${{ matrix.goos }}_${{ matrix.arch_name }}" ./cmd/vortex

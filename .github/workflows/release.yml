@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Embedded UI & Static Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/ui/package-lock.json
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build Angular UI for go:embed
+        working-directory: web/ui
+        run: |
+          npm ci
+          npm run build
+          rm -rf ../../internal/web/dist/*
+          cp -r dist/vortex-ui/browser/* ../../internal/web/dist/
+
+      - name: Cross-compile static binaries and SHA-256 checksums
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          mkdir -p release-dist
+          BUILD_DATE=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}"
+
+          build_target() {
+            goos=$1
+            goarch=$2
+            goarm=$3
+            name=$4
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
+              go build -trimpath -ldflags "$LDFLAGS" -o "release-dist/${name}" ./cmd/vortex
+            (cd release-dist && sha256sum "${name}" > "${name}.sha256")
+          }
+
+          build_target linux amd64 "" vortex_linux_amd64
+          build_target linux arm64 "" vortex_linux_arm64
+          build_target linux arm "7" vortex_linux_armv7
+          build_target freebsd amd64 "" vortex_freebsd_amd64
+          build_target freebsd arm64 "" vortex_freebsd_arm64
+
+          ls -lh release-dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-dist/vortex_*
+            install/install.sh
+            install/uninstall.sh
