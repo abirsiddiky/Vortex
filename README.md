@@ -198,7 +198,7 @@ curl -s http://localhost:8080/api/v1/filter/catalog \
 curl -s -X PUT http://localhost:8080/api/v1/filter/services \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"service_ids":["tiktok","facebook"]}'
+  -d '{"blocked":["tiktok","facebook"]}'
 ```
 
 ### Flush Cache, Query Live Stats & Health Probes

@@ -1063,14 +1063,20 @@ install_prereqs() {
 			fi
 			;;
 		freebsd)
-			for _p in ca_root_nss curl openssl; do
-				if ! pkg_is_installed "$_p"; then
-					_need_update=1
-				fi
-			done
-			if [ "$_need_update" -eq 1 ]; then
+			_fb_pkgs=""
+			if [ ! -r /etc/ssl/cert.pem ] && ! pkg_is_installed ca_root_nss; then
+				_fb_pkgs="${_fb_pkgs} ca_root_nss"
+			fi
+			if ! have_cmd fetch && ! have_cmd curl; then
+				_fb_pkgs="${_fb_pkgs} curl"
+			fi
+			if ! have_cmd openssl; then
+				_fb_pkgs="${_fb_pkgs} openssl"
+			fi
+			if [ -n "$_fb_pkgs" ]; then
 				pkg_update
-				pkg_install ca_root_nss curl openssl
+				# shellcheck disable=SC2086
+				pkg_install $_fb_pkgs
 			fi
 			;;
 	esac
@@ -1784,8 +1790,14 @@ install_binary() {
 		fi
 		log_info "Installing local Vortex binary from ${OPT_BINARY_PATH}..."
 		run_cmd mkdir -p "$(dirname "$BIN_PATH")"
-		run_cmd cp "$OPT_BINARY_PATH" "$BIN_PATH"
-		run_cmd chmod 0755 "$BIN_PATH"
+		if [ "$OPT_DRY_RUN" -eq 0 ]; then
+			cp "$OPT_BINARY_PATH" "${BIN_PATH}.new"
+			chmod 0755 "${BIN_PATH}.new"
+			chown root:0 "${BIN_PATH}.new" 2>/dev/null || true
+			mv -f "${BIN_PATH}.new" "$BIN_PATH"
+		else
+			log_info "[dry-run] atomic install ${OPT_BINARY_PATH} -> ${BIN_PATH}"
+		fi
 		manifest_add "FILE" "$BIN_PATH"
 		log_ok "Installed Vortex binary to ${BIN_PATH}"
 		return 0
@@ -1816,9 +1828,10 @@ install_binary() {
 		fi
 		log_ok "SHA-256 checksum verified (${_actual})"
 		mkdir -p "$(dirname "$BIN_PATH")"
-		cp "$_tmp_bin" "$BIN_PATH"
-		chmod 0755 "$BIN_PATH"
-		chown root:0 "$BIN_PATH" 2>/dev/null || true
+		cp "$_tmp_bin" "${BIN_PATH}.new"
+		chmod 0755 "${BIN_PATH}.new"
+		chown root:0 "${BIN_PATH}.new" 2>/dev/null || true
+		mv -f "${BIN_PATH}.new" "$BIN_PATH"
 	fi
 	manifest_add "FILE" "$BIN_PATH"
 	log_ok "Installed ${BIN_PATH}"
@@ -1830,14 +1843,24 @@ install_uninstaller_copy() {
 		_self_dir=$(dirname "$0")
 	fi
 	if [ -n "$_self_dir" ] && [ -f "${_self_dir}/uninstall.sh" ]; then
-		run_cmd cp "${_self_dir}/uninstall.sh" "$UNINSTALL_BIN"
-		run_cmd chmod 0755 "$UNINSTALL_BIN"
+		if [ "$OPT_DRY_RUN" -eq 0 ]; then
+			cp "${_self_dir}/uninstall.sh" "${UNINSTALL_BIN}.new"
+			chmod 0755 "${UNINSTALL_BIN}.new"
+			mv -f "${UNINSTALL_BIN}.new" "$UNINSTALL_BIN"
+		else
+			log_info "[dry-run] install ${UNINSTALL_BIN}"
+		fi
 		manifest_add "FILE" "$UNINSTALL_BIN"
 	else
 		_u_url="https://raw.githubusercontent.com/${VORTEX_REPO}/main/install/uninstall.sh"
-		if fetch_file "$_u_url" "$UNINSTALL_BIN" 2>/dev/null; then
-			run_cmd chmod 0755 "$UNINSTALL_BIN"
-			manifest_add "FILE" "$UNINSTALL_BIN"
+		if [ "$OPT_DRY_RUN" -eq 0 ]; then
+			if fetch_file "$_u_url" "${UNINSTALL_BIN}.new" 2>/dev/null; then
+				chmod 0755 "${UNINSTALL_BIN}.new"
+				mv -f "${UNINSTALL_BIN}.new" "$UNINSTALL_BIN"
+				manifest_add "FILE" "$UNINSTALL_BIN"
+			fi
+		else
+			log_info "[dry-run] fetch ${_u_url} -> ${UNINSTALL_BIN}"
 		fi
 	fi
 }
