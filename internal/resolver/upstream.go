@@ -1,0 +1,517 @@
+package resolver
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/miekg/dns"
+	"github.com/quic-go/quic-go"
+	"github.com/vortex-dns/vortex/internal/config"
+)
+
+// UpstreamStats holds runtime health and performance metrics for a single upstream.
+type UpstreamStats struct {
+	Name       string  `json:"name"`
+	Address    string  `json:"address"`
+	Protocol   string  `json:"protocol"`
+	Healthy    bool    `json:"healthy"`
+	AvgRTTMs   float64 `json:"avg_rtt_ms"`
+	Queries    uint64  `json:"queries"`
+	Errors     uint64  `json:"errors"`
+	LastError  string  `json:"last_error,omitempty"`
+	LastCheck  string  `json:"last_check,omitempty"`
+}
+
+// Upstream represents a single configured upstream DNS server supporting
+// UDP, TCP, DoT (tls://), DoH (https://), and DoQ (quic://).
+type Upstream struct {
+	name           string
+	rawAddr        string
+	proto          string // "udp", "tcp", "dot", "doh", "doq"
+	dialAddr       string // static host:port (or bootstrap IP:port)
+	dialHost       string // hostname or static IP
+	dialPort       string
+	needsBootstrap bool
+	bootstrap      *BootstrapResolver
+	serverName     string // TLS SNI
+	dohURL         string
+	timeout        time.Duration
+	httpClient     *http.Client
+	udpClient      *dns.Client
+	tcpClient      *dns.Client
+	dotClient      *dns.Client
+
+	// Pooled RFC 9250 DoQ QUIC connection (reused across concurrent streams).
+	doqMu        sync.Mutex
+	doqConn      quic.Connection
+	doqTLSConfig *tls.Config // optional override for tests; nil uses verified TLS 1.3
+	doqDials     atomic.Uint64
+	doqReuses    atomic.Uint64
+
+	healthy     atomic.Bool
+	ewmaMicros  atomic.Int64 // exponentially weighted moving average RTT in microseconds
+	queries     atomic.Uint64
+	errCount    atomic.Uint64
+	consecFails atomic.Int32
+
+	mu        sync.RWMutex
+	lastError string
+	lastCheck time.Time
+}
+
+// NewUpstream parses an upstream address and initializes its transport client without dynamic bootstrap DNS.
+func NewUpstream(cfg config.UpstreamConfig, timeout time.Duration) (*Upstream, error) {
+	return NewUpstreamWithBootstrap(cfg, timeout, nil)
+}
+
+// NewUpstreamWithBootstrap parses an upstream address and wires an optional dynamic BootstrapResolver
+// for hostname-addressed UDP/TCP/DoT/DoH/DoQ upstreams when cfg.BootstrapIP is not set.
+func NewUpstreamWithBootstrap(cfg config.UpstreamConfig, timeout time.Duration, boot *BootstrapResolver) (*Upstream, error) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	raw := strings.TrimSpace(cfg.Address)
+	if !strings.Contains(raw, "://") {
+		raw = "udp://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse upstream %q: %w", cfg.Address, err)
+	}
+
+	name := cfg.Name
+	if name == "" {
+		name = cfg.Address
+	}
+
+	up := &Upstream{
+		name:      name,
+		rawAddr:   cfg.Address,
+		timeout:   timeout,
+		bootstrap: boot,
+	}
+	up.healthy.Store(true)
+	up.ewmaMicros.Store(int64(25 * time.Millisecond / time.Microsecond)) // initial 25ms prior
+
+	host := u.Hostname()
+	port := u.Port()
+	dialHost := host
+	if cfg.BootstrapIP != "" {
+		dialHost = cfg.BootstrapIP
+	}
+	up.serverName = host
+	up.dialHost = dialHost
+	up.needsBootstrap = net.ParseIP(dialHost) == nil
+
+	switch strings.ToLower(u.Scheme) {
+	case "udp":
+		if port == "" {
+			port = "53"
+		}
+		up.proto = "udp"
+		up.dialPort = port
+		up.dialAddr = net.JoinHostPort(dialHost, port)
+		up.udpClient = &dns.Client{Net: "udp", Timeout: timeout, UDPSize: 1232}
+		up.tcpClient = &dns.Client{Net: "tcp", Timeout: timeout}
+
+	case "tcp":
+		if port == "" {
+			port = "53"
+		}
+		up.proto = "tcp"
+		up.dialPort = port
+		up.dialAddr = net.JoinHostPort(dialHost, port)
+		up.tcpClient = &dns.Client{Net: "tcp", Timeout: timeout}
+
+	case "tls", "dot":
+		if port == "" {
+			port = "853"
+		}
+		up.proto = "dot"
+		up.dialPort = port
+		up.dialAddr = net.JoinHostPort(dialHost, port)
+		up.dotClient = &dns.Client{
+			Net:     "tcp-tls",
+			Timeout: timeout,
+			TLSConfig: &tls.Config{
+				ServerName: up.serverName,
+				MinVersion: tls.VersionTLS12,
+			},
+		}
+
+	case "https", "doh":
+		if port == "" {
+			port = "443"
+		}
+		up.proto = "doh"
+		up.dohURL = raw
+		up.dialPort = port
+		up.dialAddr = net.JoinHostPort(dialHost, port)
+		dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+		tr := &http.Transport{
+			ForceAttemptHTTP2:   true,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 32,
+			IdleConnTimeout:     90 * time.Second,
+			TLSClientConfig: &tls.Config{
+				ServerName: up.serverName,
+				MinVersion: tls.VersionTLS12,
+			},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				target, derr := up.resolveDialAddr(ctx)
+				if derr != nil {
+					return nil, derr
+				}
+				return dialer.DialContext(ctx, network, target)
+			},
+		}
+		up.httpClient = &http.Client{Transport: tr, Timeout: timeout}
+
+	case "quic", "doq":
+		if port == "" {
+			port = "853"
+		}
+		up.proto = "doq"
+		up.dialPort = port
+		up.dialAddr = net.JoinHostPort(dialHost, port)
+
+	default:
+		return nil, fmt.Errorf("unsupported upstream scheme %q", u.Scheme)
+	}
+
+	return up, nil
+}
+
+func (u *Upstream) resolveDialAddr(ctx context.Context) (string, error) {
+	if !u.needsBootstrap || u.bootstrap == nil {
+		return u.dialAddr, nil
+	}
+	ips, err := u.bootstrap.LookupIP(ctx, u.dialHost)
+	if err != nil {
+		return "", err
+	}
+	return net.JoinHostPort(ips[0].String(), u.dialPort), nil
+}
+
+// Exchange sends a DNS query to this upstream and updates EWMA latency and health state.
+func (u *Upstream) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Duration, error) {
+	start := time.Now()
+	u.queries.Add(1)
+
+	var (
+		resp *dns.Msg
+		err  error
+	)
+
+	switch u.proto {
+	case "udp":
+		var target string
+		target, err = u.resolveDialAddr(ctx)
+		if err == nil {
+			resp, _, err = u.udpClient.ExchangeContext(ctx, req, target)
+			if err == nil && resp != nil && resp.Truncated {
+				resp, _, err = u.tcpClient.ExchangeContext(ctx, req, target)
+			}
+		}
+	case "tcp":
+		var target string
+		target, err = u.resolveDialAddr(ctx)
+		if err == nil {
+			resp, _, err = u.tcpClient.ExchangeContext(ctx, req, target)
+		}
+	case "dot":
+		var target string
+		target, err = u.resolveDialAddr(ctx)
+		if err == nil {
+			resp, _, err = u.dotClient.ExchangeContext(ctx, req, target)
+		}
+	case "doh":
+		resp, err = u.exchangeDoH(ctx, req)
+	case "doq":
+		resp, err = u.exchangeDoQ(ctx, req)
+	default:
+		err = errors.New("unknown upstream protocol")
+	}
+
+	rtt := time.Since(start)
+	if err != nil || resp == nil {
+		u.recordFailure(err)
+		if u.needsBootstrap && u.bootstrap != nil {
+			u.bootstrap.Invalidate(u.dialHost)
+		}
+		if err == nil {
+			err = errors.New("empty upstream response")
+		}
+		return nil, rtt, err
+	}
+
+	u.recordSuccess(rtt)
+	return resp, rtt, nil
+}
+
+func (u *Upstream) exchangeDoH(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
+	wire, err := req.Pack()
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.dohURL, bytes.NewReader(wire))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/dns-message")
+	httpReq.Header.Set("Accept", "application/dns-message")
+
+	httpResp, err := u.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer httpResp.Body.Close()
+
+	if httpResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("DoH HTTP status %d", httpResp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, 65536))
+	if err != nil {
+		return nil, err
+	}
+	resp := new(dns.Msg)
+	if err := resp.Unpack(body); err != nil {
+		return nil, fmt.Errorf("DoH unpack: %w", err)
+	}
+	return resp, nil
+}
+
+// Close releases pooled upstream transport resources (such as DoQ QUIC connections and idle HTTP sockets).
+func (u *Upstream) Close() {
+	if u.httpClient != nil {
+		u.httpClient.CloseIdleConnections()
+	}
+	u.doqMu.Lock()
+	if u.doqConn != nil {
+		_ = u.doqConn.CloseWithError(0, "upstream closed")
+		u.doqConn = nil
+	}
+	u.doqMu.Unlock()
+}
+
+// DoQPoolStats returns (dials, reuses) for RFC 9250 QUIC connection pooling diagnostics and tests.
+func (u *Upstream) DoQPoolStats() (dials uint64, reuses uint64) {
+	return u.doqDials.Load(), u.doqReuses.Load()
+}
+
+func (u *Upstream) getDoQConn(ctx context.Context) (conn quic.Connection, reused bool, err error) {
+	u.doqMu.Lock()
+	if u.doqConn != nil && u.doqConn.Context().Err() == nil {
+		c := u.doqConn
+		u.doqMu.Unlock()
+		u.doqReuses.Add(1)
+		return c, true, nil
+	}
+	if u.doqConn != nil {
+		_ = u.doqConn.CloseWithError(0, "stale")
+		u.doqConn = nil
+	}
+	u.doqMu.Unlock()
+
+	dialCtx, cancel := context.WithTimeout(ctx, u.timeout)
+	defer cancel()
+
+	target, err := u.resolveDialAddr(dialCtx)
+	if err != nil {
+		return nil, false, fmt.Errorf("DoQ bootstrap: %w", err)
+	}
+
+	tlsConf := u.doqTLSConfig
+	if tlsConf == nil {
+		tlsConf = &tls.Config{
+			ServerName: u.serverName,
+			NextProtos: []string{"doq"},
+			MinVersion: tls.VersionTLS13,
+		}
+	}
+	dialed, err := quic.DialAddr(dialCtx, target, tlsConf, &quic.Config{
+		HandshakeIdleTimeout: u.timeout,
+		MaxIdleTimeout:       60 * time.Second,
+		KeepAlivePeriod:      20 * time.Second,
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("DoQ dial: %w", err)
+	}
+	u.doqDials.Add(1)
+
+	u.doqMu.Lock()
+	if u.doqConn != nil && u.doqConn.Context().Err() == nil {
+		// Another goroutine raced and established a healthy pooled connection first.
+		existing := u.doqConn
+		u.doqMu.Unlock()
+		_ = dialed.CloseWithError(0, "duplicate")
+		u.doqReuses.Add(1)
+		return existing, true, nil
+	}
+	u.doqConn = dialed
+	u.doqMu.Unlock()
+	return dialed, false, nil
+}
+
+func (u *Upstream) dropDoQConn(bad quic.Connection) {
+	u.doqMu.Lock()
+	if u.doqConn == bad {
+		u.doqConn = nil
+	}
+	u.doqMu.Unlock()
+	if bad != nil {
+		_ = bad.CloseWithError(0, "reset")
+	}
+}
+
+// exchangeDoQ implements RFC 9250 DNS over QUIC with pooled QUIC connection reuse
+// and a single transparent retry if a pooled idle connection was closed by the peer.
+func (u *Upstream) exchangeDoQ(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
+	qCopy := req.Copy()
+	origID := qCopy.Id
+	// RFC 9250 §4.2.1: Message ID MUST be set to 0 for DoQ.
+	qCopy.Id = 0
+	wire, err := qCopy.Pack()
+	if err != nil {
+		return nil, err
+	}
+
+	frame := make([]byte, 2+len(wire))
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(wire)))
+	copy(frame[2:], wire)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		conn, reused, err := u.getDoQConn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := u.exchangeDoQStream(ctx, conn, frame, origID)
+		if err == nil {
+			return resp, nil
+		}
+		u.dropDoQConn(conn)
+		// Retry once on a fresh QUIC connection only when the failed attempt used a pooled connection.
+		if !reused {
+			return nil, err
+		}
+	}
+	return nil, errors.New("DoQ exchange failed after reconnect")
+}
+
+func (u *Upstream) exchangeDoQStream(ctx context.Context, conn quic.Connection, frame []byte, origID uint16) (*dns.Msg, error) {
+	streamCtx, cancel := context.WithTimeout(ctx, u.timeout)
+	defer cancel()
+
+	stream, err := conn.OpenStreamSync(streamCtx)
+	if err != nil {
+		return nil, fmt.Errorf("DoQ open stream: %w", err)
+	}
+	if deadline, ok := streamCtx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	}
+
+	if _, err := stream.Write(frame); err != nil {
+		stream.CancelWrite(0)
+		return nil, fmt.Errorf("DoQ write: %w", err)
+	}
+	if err := stream.Close(); err != nil {
+		return nil, fmt.Errorf("DoQ close write: %w", err)
+	}
+
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+		return nil, fmt.Errorf("DoQ read len: %w", err)
+	}
+	respLen := binary.BigEndian.Uint16(lenBuf[:])
+	respBuf := make([]byte, respLen)
+	if _, err := io.ReadFull(stream, respBuf); err != nil {
+		return nil, fmt.Errorf("DoQ read body: %w", err)
+	}
+
+	resp := new(dns.Msg)
+	if err := resp.Unpack(respBuf); err != nil {
+		return nil, fmt.Errorf("DoQ unpack: %w", err)
+	}
+	resp.Id = origID
+	return resp, nil
+}
+
+func (u *Upstream) recordSuccess(rtt time.Duration) {
+	u.consecFails.Store(0)
+	u.healthy.Store(true)
+	us := rtt.Microseconds()
+	if us < 1 {
+		us = 1
+	}
+	// EWMA with alpha = 0.25
+	old := u.ewmaMicros.Load()
+	next := (old*3 + us) / 4
+	u.ewmaMicros.Store(next)
+}
+
+func (u *Upstream) recordFailure(err error) {
+	u.errCount.Add(1)
+	if u.consecFails.Add(1) >= 3 {
+		u.healthy.Store(false)
+	}
+	u.mu.Lock()
+	if err != nil {
+		u.lastError = err.Error()
+	}
+	u.lastCheck = time.Now().UTC()
+	u.mu.Unlock()
+}
+
+// HealthCheck actively probes the upstream with a root NS query.
+func (u *Upstream) HealthCheck(ctx context.Context) bool {
+	m := new(dns.Msg)
+	m.SetQuestion(".", dns.TypeNS)
+	m.RecursionDesired = true
+	_, _, err := u.Exchange(ctx, m)
+	u.mu.Lock()
+	u.lastCheck = time.Now().UTC()
+	if err == nil {
+		u.lastError = ""
+	}
+	u.mu.Unlock()
+	if err == nil {
+		u.healthy.Store(true)
+		u.consecFails.Store(0)
+		return true
+	}
+	return false
+}
+
+// Stats returns a snapshot of upstream health and latency metrics.
+func (u *Upstream) Stats() UpstreamStats {
+	u.mu.RLock()
+	lastErr := u.lastError
+	lastCheck := ""
+	if !u.lastCheck.IsZero() {
+		lastCheck = u.lastCheck.Format(time.RFC3339)
+	}
+	u.mu.RUnlock()
+	return UpstreamStats{
+		Name:      u.name,
+		Address:   u.rawAddr,
+		Protocol:  u.proto,
+		Healthy:   u.healthy.Load(),
+		AvgRTTMs:  float64(u.ewmaMicros.Load()) / 1000.0,
+		Queries:   u.queries.Load(),
+		Errors:    u.errCount.Load(),
+		LastError: lastErr,
+		LastCheck: lastCheck,
+	}
+}
