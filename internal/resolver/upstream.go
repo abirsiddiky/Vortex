@@ -61,6 +61,14 @@ type Upstream struct {
 	tcpClient      *dns.Client
 	dotClient      *dns.Client
 
+	// Pooled RFC 7858 DoT (TLS over TCP) connections reused across queries.
+	dotMu        sync.Mutex
+	dotPool      []*dotPooledConn
+	dotClosed    bool
+	dotTLSConfig *tls.Config // optional override for tests; nil uses verified TLS 1.2+
+	dotDials     atomic.Uint64
+	dotReuses    atomic.Uint64
+
 	// Pooled RFC 9250 DoQ QUIC connection (reused across concurrent streams).
 	doqMu        sync.Mutex
 	doqConn      quic.Connection
@@ -317,10 +325,7 @@ func (u *Upstream) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, time.D
 			return r, e
 		})
 	case "dot":
-		resp, err = u.exchangeMultiAddr(ctx, req, func(target string) (*dns.Msg, error) {
-			r, _, e := u.dotClient.ExchangeContext(ctx, req, target)
-			return r, e
-		})
+		resp, err = u.exchangeDoT(ctx, req)
 	case "doh", "h3":
 		resp, err = u.exchangeDoH(ctx, req)
 	case "doq":
@@ -402,7 +407,7 @@ func (u *Upstream) exchangeDoH(ctx context.Context, req *dns.Msg) (*dns.Msg, err
 	return resp, nil
 }
 
-// Close releases pooled upstream transport resources (such as DoQ QUIC connections, HTTP/3, and idle HTTP sockets).
+// Close releases pooled upstream transport resources (such as DoT TLS sockets, DoQ QUIC connections, HTTP/3, and idle HTTP sockets).
 func (u *Upstream) Close() {
 	if u.h3Transport != nil {
 		_ = u.h3Transport.Close()
@@ -410,12 +415,181 @@ func (u *Upstream) Close() {
 	if u.httpClient != nil {
 		u.httpClient.CloseIdleConnections()
 	}
+	u.dotMu.Lock()
+	u.dotClosed = true
+	pool := u.dotPool
+	u.dotPool = nil
+	u.dotMu.Unlock()
+	for _, pc := range pool {
+		if pc != nil && pc.conn != nil {
+			_ = pc.conn.Close()
+		}
+	}
 	u.doqMu.Lock()
 	if u.doqConn != nil {
 		_ = u.doqConn.CloseWithError(0, "upstream closed")
 		u.doqConn = nil
 	}
 	u.doqMu.Unlock()
+}
+
+const (
+	dotMaxIdleConns = 8
+	dotMaxIdleAge   = 45 * time.Second
+)
+
+type dotPooledConn struct {
+	conn     *dns.Conn
+	target   string
+	lastUsed time.Time
+}
+
+// DoTPoolStats returns (dials, reuses) for RFC 7858 TLS connection pooling diagnostics and tests.
+func (u *Upstream) DoTPoolStats() (dials uint64, reuses uint64) {
+	return u.dotDials.Load(), u.dotReuses.Load()
+}
+
+func (u *Upstream) getDoTConn() (*dotPooledConn, bool) {
+	now := time.Now()
+	u.dotMu.Lock()
+	for len(u.dotPool) > 0 {
+		n := len(u.dotPool) - 1
+		pc := u.dotPool[n]
+		u.dotPool[n] = nil
+		u.dotPool = u.dotPool[:n]
+		if pc == nil || pc.conn == nil {
+			continue
+		}
+		if now.Sub(pc.lastUsed) > dotMaxIdleAge {
+			_ = pc.conn.Close()
+			continue
+		}
+		u.dotMu.Unlock()
+		u.dotReuses.Add(1)
+		return pc, true
+	}
+	u.dotMu.Unlock()
+	return nil, false
+}
+
+func (u *Upstream) putDoTConn(pc *dotPooledConn) {
+	if pc == nil || pc.conn == nil {
+		return
+	}
+	pc.lastUsed = time.Now()
+	u.dotMu.Lock()
+	if u.dotClosed || len(u.dotPool) >= dotMaxIdleConns {
+		u.dotMu.Unlock()
+		_ = pc.conn.Close()
+		return
+	}
+	u.dotPool = append(u.dotPool, pc)
+	u.dotMu.Unlock()
+}
+
+func (u *Upstream) dialDoTConn(ctx context.Context) (*dotPooledConn, error) {
+	targets, err := u.resolveDialAddrs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var outbound *netutil.OutboundDialer
+	if u.bootstrap != nil {
+		outbound = u.bootstrap.getOutbound()
+	}
+	tlsBase := u.dotTLSConfig
+	if tlsBase == nil {
+		tlsBase = &tls.Config{
+			ServerName: u.serverName,
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+
+	dialTimeout := u.timeout
+	if dialTimeout <= 0 {
+		dialTimeout = 3 * time.Second
+	}
+	var lastErr error
+	for _, target := range targets {
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		var rawConn net.Conn
+		var derr error
+		if outbound != nil {
+			rawConn, derr = outbound.DialContext(dialCtx, "tcp", target)
+		} else {
+			d := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+			rawConn, derr = d.DialContext(dialCtx, "tcp", target)
+		}
+		if derr != nil {
+			cancel()
+			if outbound != nil {
+				if ip, ok := parseHostPortAddr(target); ok && ip.Is6() {
+					outbound.RecordIPv6Error(ip, derr)
+				}
+			}
+			lastErr = derr
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		if tc, ok := rawConn.(*net.TCPConn); ok {
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(30 * time.Second)
+			_ = tc.SetNoDelay(true)
+		}
+		tlsConn := tls.Client(rawConn, tlsBase.Clone())
+		if herr := tlsConn.HandshakeContext(dialCtx); herr != nil {
+			cancel()
+			_ = rawConn.Close()
+			lastErr = herr
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		cancel()
+		if outbound != nil {
+			if ip, ok := parseHostPortAddr(target); ok && ip.Is6() {
+				outbound.RecordIPv6Success(ip)
+			}
+		}
+		u.dotDials.Add(1)
+		return &dotPooledConn{
+			conn:     &dns.Conn{Conn: tlsConn, UDPSize: 1232},
+			target:   target,
+			lastUsed: time.Now(),
+		}, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no DoT dial targets available")
+	}
+	return nil, lastErr
+}
+
+// exchangeDoT implements RFC 7858 DNS over TLS with pooled persistent TLS connections
+// and a single transparent retry if a pooled idle connection was closed by the peer.
+func (u *Upstream) exchangeDoT(ctx context.Context, req *dns.Msg) (*dns.Msg, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		pc, reused := u.getDoTConn()
+		if pc == nil {
+			var err error
+			pc, err = u.dialDoTConn(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		resp, _, err := u.dotClient.ExchangeWithConnContext(ctx, req, pc.conn)
+		if err == nil && resp != nil {
+			u.putDoTConn(pc)
+			return resp, nil
+		}
+		_ = pc.conn.Close()
+		// Retry once on a fresh TLS connection if the pooled idle socket was closed by the peer.
+		if !reused || ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	return nil, errors.New("DoT exchange failed after pooled retry")
 }
 
 // DoQPoolStats returns (dials, reuses) for RFC 9250 QUIC connection pooling diagnostics and tests.
