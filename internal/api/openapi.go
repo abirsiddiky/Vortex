@@ -23,6 +23,9 @@ const openAPISpec = `{
     "/auth/me": {
       "get": { "summary": "Get currently authenticated identity", "responses": { "200": { "description": "Current user" } } }
     },
+    "/auth/refresh": {
+      "post": { "summary": "Refresh a valid interactive JWT session before expiration", "responses": { "200": { "description": "Fresh JWT issued" }, "401": { "description": "Session expired or invalid" } } }
+    },
     "/stats/summary": {
       "get": { "summary": "Live dashboard overview (QPS, blocked %, cache/packet-cache ratio, recursive NS/throttle stats, top lists, query_types/protocols/rcodes breakdowns, system metrics)", "responses": { "200": { "description": "Summary snapshot" } } }
     },

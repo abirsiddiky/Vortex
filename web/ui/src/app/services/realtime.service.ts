@@ -1,4 +1,5 @@
 import { Injectable, inject, signal } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
 import { Subject } from 'rxjs';
 import { AuthService } from './auth.service';
 import { DashboardPayload, QueryEvent } from '../models/vortex.models';
@@ -6,11 +7,13 @@ import { DashboardPayload, QueryEvent } from '../models/vortex.models';
 @Injectable({ providedIn: 'root' })
 export class RealtimeService {
   private readonly auth = inject(AuthService);
+  private readonly http = inject(HttpClient);
 
   private ws: WebSocket | null = null;
   private sse: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private authProbeInFlight = false;
   private reconnectAttempt = 0;
   private shouldRun = false;
 
@@ -21,8 +24,13 @@ export class RealtimeService {
   readonly queryStream$ = new Subject<QueryEvent>();
 
   connect(): void {
+    if (!this.auth.isAuthenticated()) {
+      this.disconnect();
+      return;
+    }
     const token = this.auth.token();
     if (!token) return;
+    this.auth.maybeRefreshSession();
     this.shouldRun = true;
     this.openWebSocket(token);
   }
@@ -93,6 +101,7 @@ export class RealtimeService {
         const msg = JSON.parse(evt.data);
         if (msg.type === 'summary' && msg.data) {
           this.latestSummary.set(msg.data as DashboardPayload);
+          this.auth.maybeRefreshSession();
         } else if (msg.type === 'query' && msg.data) {
           this.pushQuery(msg.data as QueryEvent);
         }
@@ -111,18 +120,44 @@ export class RealtimeService {
         this.transport.set('offline');
         return;
       }
+      if (!this.auth.isAuthenticated()) {
+        this.disconnect();
+        this.auth.handleSessionExpired();
+        return;
+      }
       this.scheduleDisconnectedState();
       this.reconnectAttempt++;
+      if (this.reconnectAttempt === 2) {
+        this.probeAuthOnFailure();
+      }
       if (this.reconnectAttempt >= 4) {
         this.openSSEFallback(token);
         return;
       }
       const delay = this.backoffWithJitter(this.reconnectAttempt);
       this.reconnectTimer = setTimeout(() => {
+        if (!this.auth.isAuthenticated()) {
+          this.disconnect();
+          this.auth.handleSessionExpired();
+          return;
+        }
         const cur = this.auth.token();
         if (cur && this.shouldRun) this.openWebSocket(cur);
       }, delay);
     };
+  }
+
+  private probeAuthOnFailure(): void {
+    if (this.authProbeInFlight || !this.auth.token()) return;
+    this.authProbeInFlight = true;
+    this.http.get('/api/v1/auth/me').subscribe({
+      next: () => {
+        this.authProbeInFlight = false;
+      },
+      error: () => {
+        this.authProbeInFlight = false;
+      },
+    });
   }
 
   private openSSEFallback(token: string): void {
@@ -139,11 +174,17 @@ export class RealtimeService {
     });
     es.onerror = () => {
       es.close();
+      if (!this.auth.isAuthenticated()) {
+        this.disconnect();
+        this.auth.handleSessionExpired();
+        return;
+      }
+      this.probeAuthOnFailure();
       this.scheduleDisconnectedState();
       if (this.shouldRun) {
         this.reconnectTimer = setTimeout(() => {
           const cur = this.auth.token();
-          if (cur && this.shouldRun) {
+          if (cur && this.shouldRun && this.auth.isAuthenticated()) {
             this.reconnectAttempt = 0;
             this.openWebSocket(cur);
           }

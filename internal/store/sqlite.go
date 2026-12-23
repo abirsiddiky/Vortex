@@ -44,6 +44,8 @@ func OpenSQLite(dsn string, maxOpenConns int) (*SQLiteStore, error) {
 		"PRAGMA busy_timeout=5000;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA wal_autocheckpoint=1000;",
+		"PRAGMA journal_size_limit=16777216;",
 		"PRAGMA foreign_keys=ON;",
 		"PRAGMA temp_store=MEMORY;",
 	}

@@ -56,12 +56,20 @@ export class App implements OnInit, OnDestroy {
 
   constructor() {
     effect(() => {
-      if (this.auth.token()) {
+      const tok = this.auth.token();
+      if (tok && !this.auth.isTokenExpired(tok)) {
         this.realtime.connect();
       } else {
         this.realtime.disconnect();
       }
     });
+  }
+
+  @HostListener('document:visibilitychange')
+  onVisibilityChange(): void {
+    if (document.visibilityState === 'visible' && this.auth.isAuthenticated()) {
+      this.auth.maybeRefreshSession();
+    }
   }
 
   @HostListener('document:keydown.escape')

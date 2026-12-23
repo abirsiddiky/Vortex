@@ -1,6 +1,6 @@
-import { Component, inject, signal } from '@angular/core';
+import { Component, OnInit, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { Router } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { AuthService } from '../../services/auth.service';
 import { ThemeService } from '../../services/theme.service';
 
@@ -25,6 +25,10 @@ import { ThemeService } from '../../services/theme.service';
           <h1 class="vtx-page-title">Vortex</h1>
         </div>
         <p class="vtx-page-subtitle vtx-login__sub">Sign in to manage DNS resolution, zones, and filtering</p>
+
+        @if (notice()) {
+          <div class="vtx-login__notice" role="status">{{ notice() }}</div>
+        }
 
         @if (error()) {
           <div class="vtx-login__error" role="alert">{{ error() }}</div>
@@ -113,6 +117,16 @@ import { ThemeService } from '../../services/theme.service';
       width: 100%;
     }
 
+    .vtx-login__notice {
+      margin-bottom: var(--space-3);
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      font-size: var(--text-xs);
+    }
+
     .vtx-login__error {
       margin-bottom: var(--space-3);
       padding: 8px 10px;
@@ -124,19 +138,28 @@ import { ThemeService } from '../../services/theme.service';
     }
   `,
 })
-export class LoginComponent {
+export class LoginComponent implements OnInit {
   private readonly auth = inject(AuthService);
   private readonly router = inject(Router);
+  private readonly route = inject(ActivatedRoute);
   readonly theme = inject(ThemeService);
 
   username = 'admin';
   password = '';
   readonly loading = signal(false);
   readonly showPassword = signal(false);
+  readonly notice = signal('');
   readonly error = signal('');
+
+  ngOnInit(): void {
+    if (this.route.snapshot.queryParamMap.get('reason') === 'expired') {
+      this.notice.set('Your session expired. Sign in again to continue.');
+    }
+  }
 
   submit(): void {
     this.error.set('');
+    this.notice.set('');
     this.loading.set(true);
     this.auth.login(this.username, this.password).subscribe({
       next: () => {

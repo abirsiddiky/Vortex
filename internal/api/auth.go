@@ -325,3 +325,24 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		"role":     claims.Role,
 	})
 }
+
+func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	claims, _ := r.Context().Value(ctxKeyClaims).(*AuthClaims)
+	if claims == nil || strings.HasPrefix(claims.Username, "token:") {
+		writeError(w, http.StatusBadRequest, "only interactive JWT sessions can be refreshed")
+		return
+	}
+	tok, exp, err := s.signJWT(claims.Username, claims.Role)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed signing token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":      tok,
+		"expires_at": exp,
+		"user": map[string]any{
+			"username": claims.Username,
+			"role":     claims.Role,
+		},
+	})
+}

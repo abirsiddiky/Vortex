@@ -176,4 +176,32 @@ func TestLoginBruteForceRateLimiter(t *testing.T) {
 	if other.Code != http.StatusOK {
 		t.Fatalf("expected 200 from unaffected IP, got %d", other.Code)
 	}
+
+	// Refresh endpoint returns a fresh JWT for a valid session and rejects unauthenticated callers.
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(other.Body.Bytes(), &loginResp); err != nil || loginResp.Token == "" {
+		t.Fatalf("expected login token, err=%v", err)
+	}
+
+	unauthRefresh := httptest.NewRecorder()
+	h.ServeHTTP(unauthRefresh, httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil))
+	if unauthRefresh.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated refresh, got %d", unauthRefresh.Code)
+	}
+
+	refreshReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	refreshReq.Header.Set("Authorization", "Bearer "+loginResp.Token)
+	refreshRec := httptest.NewRecorder()
+	h.ServeHTTP(refreshRec, refreshReq)
+	if refreshRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on refresh, got %d: %s", refreshRec.Code, refreshRec.Body.String())
+	}
+	var refResp struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(refreshRec.Body.Bytes(), &refResp); err != nil || refResp.Token == "" {
+		t.Fatalf("expected refreshed token, err=%v", err)
+	}
 }

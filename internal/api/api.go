@@ -98,6 +98,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// Auth
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
+	mux.HandleFunc("POST /api/v1/auth/refresh", s.requireAuth(s.handleRefresh))
 
 	// Realtime streams (WebSocket + SSE fallback)
 	mux.HandleFunc("GET /api/v1/ws", s.handleWebSocket)
