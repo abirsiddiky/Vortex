@@ -133,7 +133,11 @@
           >
             {{ theme.dark() ? 'Light theme' : 'Dark theme' }}
           </button>
-          <button type="button" class="vtx-btn vtx-btn--compact vtx-btn--ghost" (click)="auth.logout()">
+          <button
+            type="button"
+            class="vtx-btn vtx-btn--compact vtx-sidebar__signout"
+            (click)="mobileMenuOpen.set(false); auth.logout()"
+          >
             Sign out
           </button>
         </div>

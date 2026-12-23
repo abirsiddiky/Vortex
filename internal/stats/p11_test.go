@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -253,6 +254,20 @@ func TestRetentionCappedAt30DaysAndAutoPruned(t *testing.T) {
 	}
 	if len(rows) != 1 || rows[0].Domain != "recent.example.com." {
 		t.Fatalf("expected only recent querylog row to remain after 30d prune, got %+v", rows)
+	}
+}
+
+func TestUptimeUsesMonotonicClock(t *testing.T) {
+	c := New(64, 7, nil, false)
+	defer c.Close()
+
+	// Verify startedAt retained Go's monotonic clock reading (time.Now() without .UTC()).
+	// Go formats monotonic times with "m=+" in String().
+	if !strings.Contains(c.startedAt.String(), "m=+") {
+		t.Fatalf("expected startedAt to preserve monotonic clock reading, got %q", c.startedAt.String())
+	}
+	if sum := c.Summary(); sum.System.UptimeSeconds < 0 {
+		t.Fatalf("expected non-negative uptime, got %d", sum.System.UptimeSeconds)
 	}
 }
 

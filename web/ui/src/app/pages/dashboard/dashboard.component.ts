@@ -226,12 +226,15 @@ export class DashboardComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   formatUptime(sec: number): string {
-    const d = Math.floor(sec / 86400);
-    const h = Math.floor((sec % 86400) / 3600);
-    const m = Math.floor((sec % 3600) / 60);
+    const total = Number.isFinite(sec) && sec > 0 ? Math.floor(sec) : 0;
+    const d = Math.floor(total / 86400);
+    const h = Math.floor((total % 86400) / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
     if (d > 0) return `${d}d ${h}h ${m}m`;
     if (h > 0) return `${h}h ${m}m`;
-    return `${m}m`;
+    if (m > 0) return `${m}m`;
+    return `${s}s`;
   }
 
   private rebuildCharts(payload: DashboardPayload): void {

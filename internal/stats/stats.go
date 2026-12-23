@@ -203,7 +203,9 @@ func New(ringSize, retentionDays int, st store.ConfigStore, promEnabled bool) *C
 		retentionDays = MaxRetentionDays
 	}
 	c := &Collector{
-		startedAt:      time.Now().UTC(),
+		// Keep monotonic clock reading (do NOT call .UTC(), which strips monotonic time
+		// in Go and causes wall-clock/NTP jumps to corrupt uptime calculations).
+		startedAt:      time.Now(),
 		store:          st,
 		retention:      retentionDays,
 		eventCh:        make(chan QueryEvent, eventChannelCap),
@@ -635,7 +637,7 @@ func (c *Collector) Summary() Summary {
 		Rcodes:        rcodes,
 		DroppedEvents: dropped,
 		System: SystemInfo{
-			UptimeSeconds: int64(time.Since(c.startedAt).Seconds()),
+			UptimeSeconds: max(int64(time.Since(c.startedAt).Seconds()), 0),
 			NumCPU:        runtime.NumCPU(),
 			Goroutines:    runtime.NumGoroutine(),
 			AllocMB:       float64(ms.Alloc) / (1024 * 1024),
