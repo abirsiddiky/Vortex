@@ -177,7 +177,14 @@ func (s *Server) handleCreateFilterRule(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.deps.Filter.Reload(r.Context())
+	_ = s.deps.Filter.ReloadCustomOverlay(r.Context())
+	if s.deps.Cache != nil {
+		if rule.MatchType == "" || rule.MatchType == "exact" {
+			s.deps.Cache.FlushDomain(rule.Pattern)
+		} else {
+			s.deps.Cache.Flush()
+		}
+	}
 	s.updateGauges()
 	writeJSON(w, http.StatusCreated, rule)
 }
@@ -202,7 +209,10 @@ func (s *Server) handleUpdateFilterRule(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.deps.Filter.Reload(r.Context())
+	_ = s.deps.Filter.ReloadCustomOverlay(r.Context())
+	if s.deps.Cache != nil {
+		s.deps.Cache.Flush()
+	}
 	s.updateGauges()
 	writeJSON(w, http.StatusOK, rule)
 }
@@ -221,7 +231,10 @@ func (s *Server) handleDeleteFilterRule(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.deps.Filter.Reload(r.Context())
+	_ = s.deps.Filter.ReloadCustomOverlay(r.Context())
+	if s.deps.Cache != nil {
+		s.deps.Cache.Flush()
+	}
 	s.updateGauges()
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -434,7 +447,7 @@ func (s *Server) handleCreateDNSRewrite(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.deps.Filter.Reload(r.Context())
+	_ = s.deps.Filter.ReloadCustomOverlay(r.Context())
 	if s.deps.Cache != nil {
 		s.deps.Cache.FlushDomain(rw.Domain)
 	}
@@ -465,7 +478,7 @@ func (s *Server) handleUpdateDNSRewrite(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.deps.Filter.Reload(r.Context())
+	_ = s.deps.Filter.ReloadCustomOverlay(r.Context())
 	if s.deps.Cache != nil {
 		s.deps.Cache.FlushDomain(rw.Domain)
 	}
@@ -486,7 +499,7 @@ func (s *Server) handleDeleteDNSRewrite(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = s.deps.Filter.Reload(r.Context())
+	_ = s.deps.Filter.ReloadCustomOverlay(r.Context())
 	if s.deps.Cache != nil {
 		s.deps.Cache.Flush()
 	}

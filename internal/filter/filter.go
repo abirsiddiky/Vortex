@@ -94,6 +94,7 @@ type compiledClient struct {
 	prefix          netip.Prefix
 	clientID        string
 	policy          store.ClientPolicy
+	groupIDs        []int64               // active filter_group IDs for overlay lookup
 	groups          []*groupRules         // pre-resolved active filter_groups for this client (0 map lookups on hot path!)
 	blockedServices map[string]*DomainSet // optional per-client blocked services
 	customKey       string                // precomputed hash of CustomUpstreams for cache & singleflight isolation
@@ -190,13 +191,31 @@ type servicesOverlay struct {
 	domainTotal int
 }
 
+// customOverlay is a small, immutable compiled overlay for user-defined filter rules
+// (allow/block/regex/modifiers) and lightweight DNS rewrites. Swapped atomically via
+// Engine.customOv so adding/editing/deleting custom rules or rewrites applies in
+// microseconds without recompiling subscribed blocklists.
+type customOverlay struct {
+	defaultGroup    *groupRules
+	groups          map[int64]*groupRules
+	hasRules        bool
+	hasModRules     bool
+	hasBadfilter    bool
+	rewritesExact   map[string]compiledRewrite
+	rewritesWild    map[string]compiledRewrite
+	hasRewrites     bool
+	totalBlockRules int
+}
+
 // Engine evaluates DNS queries against blocklists, allowlists, Adblock modifiers,
 // lightweight DNS rewrites, regexes, safe search, parental categories, per-client policies,
 // CNAME cloaking, and HTTPS SVCB hints.
 type Engine struct {
 	snap      atomic.Pointer[snapshot]
 	globalSvc atomic.Pointer[servicesOverlay]
+	customOv  atomic.Pointer[customOverlay]
 	svcMu     sync.Mutex // serializes only tiny SQLite service-toggle mutations, never touches snap
+	customMu  sync.Mutex // serializes only tiny custom-rule/rewrite overlay swaps, never touches snap
 	store     store.ConfigStore
 	logger    *slog.Logger
 	cfg       atomic.Pointer[config.FilterConfig]
@@ -241,6 +260,7 @@ func New(cfg config.FilterConfig, st store.ConfigStore, logger *slog.Logger) *En
 	e.cfg.Store(&cfg)
 	e.snap.Store(e.buildEmptySnapshot(cfg))
 	e.globalSvc.Store(&servicesOverlay{})
+	e.customOv.Store(&customOverlay{})
 	return e
 }
 
@@ -710,42 +730,11 @@ func (e *Engine) Reload(ctx context.Context) error {
 		}
 	}
 
-	for _, r := range rules {
-		if !r.Enabled {
-			continue
-		}
-		e.applyCustomRule(s, r, ensureGroup, isSuppressed)
-	}
-
-	// Compile lightweight DNS Rewrites (exact and wildcard *.domain).
-	if len(rewrites) > 0 {
-		s.rewritesExact = make(map[string]compiledRewrite)
-		s.rewritesWild = make(map[string]compiledRewrite)
-		s.rewriteExactSet = NewDomainSet(len(rewrites))
-		s.rewriteWildSet = NewDomainSet(len(rewrites))
-		for _, rw := range rewrites {
-			if !rw.Enabled {
-				continue
-			}
-			dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rw.Domain)), ".")
-			ans := strings.TrimSpace(rw.Answer)
-			if dom == "" || ans == "" {
-				continue
-			}
-			if strings.HasPrefix(dom, "*.") {
-				base := strings.TrimPrefix(dom, "*.")
-				if base != "" {
-					s.rewritesWild[base] = compiledRewrite{id: rw.ID, domain: base, answer: ans}
-					s.rewriteWildSet.Add(base)
-					s.hasRewrites = true
-				}
-			} else {
-				s.rewritesExact[dom] = compiledRewrite{id: rw.ID, domain: dom, answer: ans}
-				s.rewriteExactSet.Add(dom)
-				s.hasRewrites = true
-			}
-		}
-	}
+	// Compile custom filter rules and lightweight DNS rewrites into a dedicated
+	// incremental overlay so subsequent rule/rewrite edits swap atomically in microseconds
+	// without rebuilding the heavy blocklist snapshot.
+	customOv := e.buildCustomOverlay(rules, rewrites, isSuppressed)
+	e.customOv.Store(customOv)
 
 	svcSets, svcIDs, svcDomainTotal := compileServiceSets(globalServiceList)
 	e.globalSvc.Store(&servicesOverlay{
@@ -764,9 +753,11 @@ func (e *Engine) Reload(ctx context.Context) error {
 			gids = []int64{p.GroupID}
 		}
 		activeGroups := make([]*groupRules, 0, len(gids))
+		activeGroupIDs := make([]int64, 0, len(gids))
 		for _, gid := range gids {
 			if gr := s.groups[gid]; gr != nil {
 				activeGroups = append(activeGroups, gr)
+				activeGroupIDs = append(activeGroupIDs, gid)
 			}
 		}
 		cliServices, _, _ := compileServiceSets(p.BlockedServices)
@@ -774,6 +765,7 @@ func (e *Engine) Reload(ctx context.Context) error {
 			s.clients = append(s.clients, compiledClient{
 				prefix:          pfx,
 				policy:          p,
+				groupIDs:        activeGroupIDs,
 				groups:          activeGroups,
 				blockedServices: cliServices,
 				customKey:       customKey,
@@ -784,6 +776,7 @@ func (e *Engine) Reload(ctx context.Context) error {
 			cc := compiledClient{
 				clientID:        id,
 				policy:          p,
+				groupIDs:        activeGroupIDs,
 				groups:          activeGroups,
 				blockedServices: cliServices,
 				customKey:       customKey,
@@ -799,6 +792,108 @@ func (e *Engine) Reload(ctx context.Context) error {
 	s.totalRules = total
 	e.snap.Store(s)
 	return nil
+}
+
+// ReloadCustomOverlay recompiles ONLY custom filter rules and lightweight DNS rewrites
+// from the store and atomically swaps the small overlay in microseconds without rebuilding
+// the subscribed blocklist snapshot. If any rule uses $badfilter (which suppresses entries
+// inside subscribed lists), a coalesced background full reload is also scheduled.
+func (e *Engine) ReloadCustomOverlay(ctx context.Context) error {
+	if e.store == nil {
+		return nil
+	}
+	e.customMu.Lock()
+	rules, err := e.store.ListFilterRules(ctx)
+	if err != nil {
+		e.customMu.Unlock()
+		return err
+	}
+	rewrites, err := e.store.ListDNSRewrites(ctx)
+	if err != nil {
+		e.customMu.Unlock()
+		return err
+	}
+	prev := e.customOv.Load()
+	prevHadBadfilter := prev != nil && prev.hasBadfilter
+
+	ov := e.buildCustomOverlay(rules, rewrites, nil)
+	e.customOv.Store(ov)
+	e.customMu.Unlock()
+
+	if prevHadBadfilter || ov.hasBadfilter {
+		e.TriggerReload(nil)
+	}
+	return nil
+}
+
+func (e *Engine) buildCustomOverlay(
+	rules []store.FilterRule,
+	rewrites []store.DNSRewrite,
+	isSuppressed func(isAllow bool, dom, rx string) bool,
+) *customOverlay {
+	ov := &customOverlay{}
+	if isSuppressed == nil {
+		isSuppressed = func(bool, string, string) bool { return false }
+	}
+
+	if len(rules) > 0 {
+		ov.groups = make(map[int64]*groupRules, 4)
+		ensureOverlayGroup := func(gid int64) *groupRules {
+			if gr, ok := ov.groups[gid]; ok {
+				return gr
+			}
+			gr := newGroupRules(4, 4)
+			ov.groups[gid] = gr
+			return gr
+		}
+		tmpSnap := &snapshot{}
+		for _, r := range rules {
+			if !r.Enabled {
+				continue
+			}
+			if strings.Contains(strings.ToLower(r.Pattern), "badfilter") {
+				ov.hasBadfilter = true
+			}
+			e.applyCustomRule(tmpSnap, r, ensureOverlayGroup, isSuppressed)
+		}
+		ov.hasModRules = tmpSnap.hasModRules
+		ov.defaultGroup = ov.groups[0]
+		for _, gr := range ov.groups {
+			ov.totalBlockRules += gr.blockSuffix.Len() + gr.blockExact.Len() + len(gr.blockRegex)
+			if gr.hasAdvanced || gr.blockSuffix.Len() > 0 || gr.blockExact.Len() > 0 ||
+				gr.allowSuffix.Len() > 0 || gr.allowExact.Len() > 0 ||
+				len(gr.blockRegex) > 0 || len(gr.allowRegex) > 0 {
+				ov.hasRules = true
+			}
+		}
+	}
+
+	if len(rewrites) > 0 {
+		ov.rewritesExact = make(map[string]compiledRewrite, len(rewrites))
+		ov.rewritesWild = make(map[string]compiledRewrite)
+		for _, rw := range rewrites {
+			if !rw.Enabled {
+				continue
+			}
+			dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rw.Domain)), ".")
+			ans := strings.TrimSpace(rw.Answer)
+			if dom == "" || ans == "" {
+				continue
+			}
+			if strings.HasPrefix(dom, "*.") {
+				base := strings.TrimPrefix(dom, "*.")
+				if base != "" {
+					ov.rewritesWild[base] = compiledRewrite{id: rw.ID, domain: base, answer: ans}
+					ov.hasRewrites = true
+				}
+			} else {
+				ov.rewritesExact[dom] = compiledRewrite{id: rw.ID, domain: dom, answer: ans}
+				ov.hasRewrites = true
+			}
+		}
+	}
+
+	return ov
 }
 
 // BlockedServices returns the currently active globally blocked service IDs.
@@ -1416,13 +1511,16 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 	if s == nil || !s.enabled {
 		return Decision{Action: ActionAllow}
 	}
+	co := e.customOv.Load()
 
 	var policy *store.ClientPolicy
 	var activeGroups []*groupRules
+	var activeGroupIDs []int64
 	var clientServices map[string]*DomainSet
 	if cc := s.matchClient(clientIP, clientID); cc != nil {
 		policy = &cc.policy
 		activeGroups = cc.groups
+		activeGroupIDs = cc.groupIDs
 		clientServices = cc.blockedServices
 	}
 
@@ -1448,7 +1546,18 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 	}
 
 	// 2. Lightweight DNS Rewrites (exact > longest-suffix wildcard, with CNAME loop guard).
-	if s.hasRewrites {
+	if co != nil && co.hasRewrites {
+		if rw, ok := matchDNSRewriteMaps(co.rewritesExact, co.rewritesWild, domain); ok {
+			return Decision{
+				Action:      ActionRewrite,
+				Reason:      "dns_rewrite",
+				MatchedRule: rw.domain,
+				RuleSource:  "rewrite",
+				RuleID:      rw.id,
+				RewriteSpec: &DNSRewriteSpec{Rcode: dns.RcodeSuccess, Value: rw.answer},
+			}
+		}
+	} else if s.hasRewrites {
 		if rw, ok := s.matchDNSRewrite(domain); ok {
 			return Decision{
 				Action:      ActionRewrite,
@@ -1463,25 +1572,57 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 
 	// Fast path: unassigned client uses Default group 0 directly (zero slice allocation).
 	if policy == nil {
+		var cgr *groupRules
+		if co != nil && co.hasRules {
+			cgr = co.defaultGroup
+		}
 		gr := s.defaultGroup
-		if gr != nil {
-			if gr.hasAdvanced {
-				if dec, matched := checkGroupImportantAllow(gr, domain, qtype, clientIP, clientID); matched {
-					return dec
-				}
-				if dec, matched := checkGroupImportantBlock(gr, domain, qtype, clientIP, clientID, blockMode); matched {
-					return dec
-				}
+
+		// $important allow
+		if cgr != nil && cgr.hasAdvanced {
+			if dec, matched := checkGroupImportantAllow(cgr, domain, qtype, clientIP, clientID); matched {
+				return dec
 			}
+		}
+		if gr != nil && gr.hasAdvanced {
+			if dec, matched := checkGroupImportantAllow(gr, domain, qtype, clientIP, clientID); matched {
+				return dec
+			}
+		}
+		// $important block / $dnsrewrite
+		if cgr != nil && cgr.hasAdvanced {
+			if dec, matched := checkGroupImportantBlock(cgr, domain, qtype, clientIP, clientID, blockMode); matched {
+				return dec
+			}
+		}
+		if gr != nil && gr.hasAdvanced {
+			if dec, matched := checkGroupImportantBlock(gr, domain, qtype, clientIP, clientID, blockMode); matched {
+				return dec
+			}
+		}
+		// Normal allow (custom rules + subscribed allowlists)
+		if cgr != nil {
+			if dec, matched := checkGroupAllow(cgr, domain, qtype, clientIP, clientID); matched {
+				return dec
+			}
+		}
+		if gr != nil {
 			if dec, matched := checkGroupAllow(gr, domain, qtype, clientIP, clientID); matched {
 				return dec
 			}
 		}
+		// Parental & blocked services
 		if dec, matched := checkParental(s, policy, domain, blockMode); matched {
 			return dec
 		}
 		if dec, matched := checkBlockedServices(e.globalServiceSets(), nil, domain, blockMode); matched {
 			return dec
+		}
+		// Normal block (custom rules + subscribed blocklists)
+		if cgr != nil {
+			if dec, matched := checkGroupBlock(cgr, domain, qtype, clientIP, clientID, blockMode); matched {
+				return dec
+			}
 		}
 		if gr != nil {
 			if dec, matched := checkGroupBlock(gr, domain, qtype, clientIP, clientID, blockMode); matched {
@@ -1492,6 +1633,15 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 	}
 
 	// 3. $important allow rules across all active groups (highest priority).
+	if co != nil && co.hasModRules {
+		for _, gid := range activeGroupIDs {
+			if cgr := co.groups[gid]; cgr != nil && cgr.hasAdvanced {
+				if dec, matched := checkGroupImportantAllow(cgr, domain, qtype, clientIP, clientID); matched {
+					return dec
+				}
+			}
+		}
+	}
 	if s.hasModRules {
 		for _, gr := range activeGroups {
 			if gr.hasAdvanced {
@@ -1500,7 +1650,18 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 				}
 			}
 		}
-		// 4. $important block / $dnsrewrite rules across all active groups (beats normal allowlists!).
+	}
+	// 4. $important block / $dnsrewrite rules across all active groups (beats normal allowlists!).
+	if co != nil && co.hasModRules {
+		for _, gid := range activeGroupIDs {
+			if cgr := co.groups[gid]; cgr != nil && cgr.hasAdvanced {
+				if dec, matched := checkGroupImportantBlock(cgr, domain, qtype, clientIP, clientID, blockMode); matched {
+					return dec
+				}
+			}
+		}
+	}
+	if s.hasModRules {
 		for _, gr := range activeGroups {
 			if gr.hasAdvanced {
 				if dec, matched := checkGroupImportantBlock(gr, domain, qtype, clientIP, clientID, blockMode); matched {
@@ -1511,6 +1672,15 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 	}
 
 	// 5. Normal allow rules across ALL of the client's active groups.
+	if co != nil && co.hasRules {
+		for _, gid := range activeGroupIDs {
+			if cgr := co.groups[gid]; cgr != nil {
+				if dec, matched := checkGroupAllow(cgr, domain, qtype, clientIP, clientID); matched {
+					return dec
+				}
+			}
+		}
+	}
 	for _, gr := range activeGroups {
 		if dec, matched := checkGroupAllow(gr, domain, qtype, clientIP, clientID); matched {
 			return dec
@@ -1526,6 +1696,15 @@ func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, cl
 	}
 
 	// 7. Normal block / $dnsrewrite rules across ALL of the client's active groups.
+	if co != nil && co.hasRules {
+		for _, gid := range activeGroupIDs {
+			if cgr := co.groups[gid]; cgr != nil {
+				if dec, matched := checkGroupBlock(cgr, domain, qtype, clientIP, clientID, blockMode); matched {
+					return dec
+				}
+			}
+		}
+	}
 	for _, gr := range activeGroups {
 		if dec, matched := checkGroupBlock(gr, domain, qtype, clientIP, clientID, blockMode); matched {
 			return dec
@@ -1974,6 +2153,9 @@ func (e *Engine) RuleCount() int {
 	if ov := e.globalSvc.Load(); ov != nil {
 		total += ov.domainTotal
 	}
+	if co := e.customOv.Load(); co != nil {
+		total += co.totalBlockRules
+	}
 	return total
 }
 
@@ -2194,20 +2376,24 @@ func groupNeedsFullEvalBytes(gr *groupRules, domain []byte) bool {
 
 // matchDNSRewrite looks up exact or longest-suffix wildcard rewrites with CNAME loop guard (max 4 hops).
 func (s *snapshot) matchDNSRewrite(domain string) (compiledRewrite, bool) {
+	return matchDNSRewriteMaps(s.rewritesExact, s.rewritesWild, domain)
+}
+
+func matchDNSRewriteMaps(exact, wild map[string]compiledRewrite, domain string) (compiledRewrite, bool) {
 	clean := strings.TrimSuffix(strings.ToLower(domain), ".")
 	if clean == "" {
 		return compiledRewrite{}, false
 	}
 	lookupOnce := func(d string) (compiledRewrite, bool) {
-		if rw, ok := s.rewritesExact[d]; ok {
+		if rw, ok := exact[d]; ok {
 			return rw, true
 		}
-		if len(s.rewritesWild) == 0 {
+		if len(wild) == 0 {
 			return compiledRewrite{}, false
 		}
 		cur := d
 		for {
-			if rw, ok := s.rewritesWild[cur]; ok {
+			if rw, ok := wild[cur]; ok {
 				return rw, true
 			}
 			dot := strings.IndexByte(cur, '.')
