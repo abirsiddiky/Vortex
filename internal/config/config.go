@@ -634,6 +634,12 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid authority.dnssec_nsec3_salt %q: %w", s, err)
 		}
 	}
+	if c.Stats.RetentionDays > 30 {
+		c.Stats.RetentionDays = 30
+	}
+	if c.Stats.QueryLogRetentionDays > 30 {
+		c.Stats.QueryLogRetentionDays = 30
+	}
 	if c.Cluster.Enabled {
 		switch c.Cluster.Role {
 		case "primary", "replica":

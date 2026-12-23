@@ -30,7 +30,7 @@ const openAPISpec = `{
       "get": { "summary": "Live dashboard overview (QPS, blocked %, cache/packet-cache ratio, recursive NS/throttle stats, top lists, query_types/protocols/rcodes breakdowns, system metrics)", "responses": { "200": { "description": "Summary snapshot" } } }
     },
     "/stats/history": {
-      "get": { "summary": "Aggregated multi-granularity time-series metrics (window=1h|24h|7d|30d|1y, optional granularity=1m|1h|1d)", "responses": { "200": { "description": "Time-series buckets" } } }
+      "get": { "summary": "Aggregated multi-granularity time-series metrics (window=1h|24h|7d|30d, optional granularity=1m|1h|1d)", "responses": { "200": { "description": "Time-series buckets" } } }
     },
     "/stats/upstreams": {
       "get": { "summary": "Per-upstream health and EWMA latency stats", "responses": { "200": { "description": "Upstream metrics" } } }

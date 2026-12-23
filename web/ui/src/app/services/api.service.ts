@@ -30,7 +30,7 @@ export class ApiService {
     return this.http.get<DashboardPayload>(`${this.base}/stats/summary`);
   }
 
-  getHistory(window: '24h' | '7d' | '30d' | '1y') {
+  getHistory(window: '24h' | '7d' | '30d') {
     return this.http.get<TimeSeriesBucket[]>(`${this.base}/stats/history`, {
       params: { window },
     });

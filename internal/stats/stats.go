@@ -189,14 +189,18 @@ type Collector struct {
 	metrics *Metrics
 }
 
+// MaxRetentionDays is the hard maximum retention window for saved queries and time-series data.
+// Queries and rollups older than 30 days are automatically pruned.
+const MaxRetentionDays = 30
+
 // New creates a Collector with ring buffer size and optional persistent store,
 // starting its dedicated background aggregator goroutine immediately.
 func New(ringSize, retentionDays int, st store.ConfigStore, promEnabled bool) *Collector {
 	if ringSize <= 0 {
 		ringSize = 10000
 	}
-	if retentionDays <= 0 {
-		retentionDays = 30
+	if retentionDays <= 0 || retentionDays > MaxRetentionDays {
+		retentionDays = MaxRetentionDays
 	}
 	c := &Collector{
 		startedAt:      time.Now().UTC(),
@@ -229,6 +233,9 @@ func New(ringSize, retentionDays int, st store.ConfigStore, promEnabled bool) *C
 func (c *Collector) SetQueryLogStore(ql *QueryLogStore, retentionDays int) {
 	if retentionDays <= 0 {
 		retentionDays = c.retention
+	}
+	if retentionDays > MaxRetentionDays {
+		retentionDays = MaxRetentionDays
 	}
 	c.qlMu.Lock()
 	c.qlStore = ql
@@ -719,15 +726,16 @@ func (c *Collector) QueryLogContext(ctx context.Context, f QueryLogFilter) []Que
 	return out
 }
 
-// History returns persisted time-series buckets for "1h", "24h", "7d", "30d", or "1y"
-// using automatic granularity selection (1m for <=24h, 1h for 7d, 1d for 30d/1y).
+// History returns persisted time-series buckets for "1h", "24h", "7d", or "30d"
+// using automatic granularity selection (1m for <=24h, 1h for 7d, 1d for 30d).
 func (c *Collector) History(ctx context.Context, window string) ([]store.TimeSeriesBucket, error) {
 	return c.HistoryWithGranularity(ctx, window, "")
 }
 
 // HistoryWithGranularity returns persisted time-series buckets with optional explicit
 // granularity ("1m", "1h", or "1d"). If granularity is empty, it is chosen automatically
-// from window: "1h"/"24h" -> "1m", "7d" -> "1h", "30d"/"1y"/"365d" -> "1d".
+// from window: "1h"/"24h" -> "1m", "7d" -> "1h", "30d" -> "1d". Windows beyond 30d
+// are capped at 30 days.
 func (c *Collector) HistoryWithGranularity(ctx context.Context, window, granularity string) ([]store.TimeSeriesBucket, error) {
 	if c.store == nil {
 		return []store.TimeSeriesBucket{}, nil
@@ -742,10 +750,7 @@ func (c *Collector) HistoryWithGranularity(ctx context.Context, window, granular
 		dur = 7 * 24 * time.Hour
 		autoGran = "1h"
 	case "30d":
-		dur = 30 * 24 * time.Hour
-		autoGran = "1d"
-	case "1y", "365d":
-		dur = 365 * 24 * time.Hour
+		dur = MaxRetentionDays * 24 * time.Hour
 		autoGran = "1d"
 	}
 
@@ -783,10 +788,36 @@ func (c *Collector) HistoryWithGranularity(ctx context.Context, window, granular
 	return aggregateBuckets(raw, gran), nil
 }
 
+// PruneExpired immediately deletes persisted time-series buckets and querylog rows
+// older than the configured retention window (capped at MaxRetentionDays = 30 days).
+func (c *Collector) PruneExpired(ctx context.Context) {
+	now := time.Now().UTC()
+	if c.store != nil {
+		ret := c.retention
+		if ret <= 0 || ret > MaxRetentionDays {
+			ret = MaxRetentionDays
+		}
+		_ = c.store.PruneTimeSeries(ctx, now.AddDate(0, 0, -ret))
+	}
+	c.qlMu.RLock()
+	ql := c.qlStore
+	qlRet := c.qlRetentionDays
+	c.qlMu.RUnlock()
+	if ql != nil {
+		if qlRet <= 0 || qlRet > MaxRetentionDays {
+			qlRet = MaxRetentionDays
+		}
+		_, _, _ = ql.PruneBeforeChunked(ctx, now.AddDate(0, 0, -qlRet), qlDefaultPruneChunk)
+	}
+}
+
 // StartRollupLoop flushes 1m/1h/1d time-series metrics every minute, truncates top-N maps
-// to top-100 every hour, and prunes old buckets according to retention.
+// to top-100 every hour, and automatically prunes expired queries and buckets on startup and periodically.
 func (c *Collector) StartRollupLoop(ctx context.Context) {
 	go func() {
+		// Prune any data older than retention immediately on startup so stale rows are cleaned even after restarts.
+		c.PruneExpired(ctx)
+
 		minTicker := time.NewTicker(1 * time.Minute)
 		hourTicker := time.NewTicker(1 * time.Hour)
 		defer minTicker.Stop()
@@ -804,14 +835,7 @@ func (c *Collector) StartRollupLoop(ctx context.Context) {
 				}
 			case <-hourTicker.C:
 				c.TruncateTopMaps(hourlyTopTruncateMax)
-				c.qlMu.RLock()
-				ql := c.qlStore
-				qlRet := c.qlRetentionDays
-				c.qlMu.RUnlock()
-				if ql != nil && qlRet > 0 {
-					cutoff := time.Now().UTC().AddDate(0, 0, -qlRet)
-					_, _, _ = ql.PruneBeforeChunked(ctx, cutoff, qlDefaultPruneChunk)
-				}
+				c.PruneExpired(ctx)
 			}
 		}
 	}()

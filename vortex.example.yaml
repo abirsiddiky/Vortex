@@ -253,9 +253,9 @@ stats:
   query_log_size: 50000
   # Dedicated WAL-mode SQLite file for persistent query history (kept separate from vortex.db; set "" to disable)
   query_log_db_path: "./data/querylog.db"
-  # Retention window in days for persistent querylog.db rows (pruned hourly in 50,000-row chunks)
+  # Retention window in days for persistent querylog.db rows (max 30 days; older queries are deleted automatically)
   query_log_retention_days: 7
-  # Retention window in days for persisted 1m, 1h, and 1d time-series rollups
+  # Retention window in days for persisted 1m, 1h, and 1d time-series rollups (max 30 days; older data is deleted automatically)
   retention_days: 30
   # Enable Prometheus /metrics endpoint on API server (includes vortex_stats_dropped_events_total)
   prometheus_enabled: true

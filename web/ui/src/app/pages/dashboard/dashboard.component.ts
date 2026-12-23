@@ -105,8 +105,8 @@ export class DashboardComponent implements OnInit, AfterViewInit, OnDestroy {
   @ViewChild('upstreamCanvas') upstreamCanvas?: ElementRef<HTMLCanvasElement>;
   @ViewChild('historyCanvas') historyCanvas?: ElementRef<HTMLCanvasElement>;
 
-  readonly windows: ('24h' | '7d' | '30d' | '1y')[] = ['24h', '7d', '30d', '1y'];
-  readonly historyWindow = signal<'24h' | '7d' | '30d' | '1y'>('24h');
+  readonly windows: ('24h' | '7d' | '30d')[] = ['24h', '7d', '30d'];
+  readonly historyWindow = signal<'24h' | '7d' | '30d'>('24h');
   readonly data = signal<DashboardPayload | null>(null);
   readonly history = signal<TimeSeriesBucket[]>([]);
   readonly loadError = signal('');
@@ -184,7 +184,7 @@ export class DashboardComponent implements OnInit, AfterViewInit, OnDestroy {
     this.historyChart?.destroy();
   }
 
-  loadHistory(w: '24h' | '7d' | '30d' | '1y'): void {
+  loadHistory(w: '24h' | '7d' | '30d'): void {
     this.historyWindow.set(w);
     this.api.getHistory(w).subscribe({
       next: (buckets) => {

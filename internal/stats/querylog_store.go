@@ -77,6 +77,8 @@ func OpenQueryLogStore(dsn string) (*QueryLogStore, error) {
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA wal_autocheckpoint=1000;",
+		"PRAGMA journal_size_limit=16777216;",
 		"PRAGMA busy_timeout=5000;",
 		"PRAGMA temp_store=MEMORY;",
 		"PRAGMA cache_size=-16000;",

@@ -151,10 +151,6 @@ func TestMultiGranularityRollups1m1h1d(t *testing.T) {
 	if err != nil || len(b30d) != 1 || b30d[0].TotalQueries != 2 {
 		t.Fatalf("expected 1d rollup for 30d window, got %+v err=%v", b30d, err)
 	}
-	b1y, err := c.History(ctx, "1y")
-	if err != nil || len(b1y) != 1 || b1y[0].TotalQueries != 2 {
-		t.Fatalf("expected 1d rollup for 1y window, got %+v err=%v", b1y, err)
-	}
 
 	// Verify legacy 1m fallback aggregation when rollups table has no rows for the requested granularity.
 	stLegacy, err := store.OpenSQLite(":memory:", 1)
@@ -198,6 +194,66 @@ func TestGracefulCloseAndConcurrentRecordNoPanic(t *testing.T) {
 	c.Close()
 	c.Close() // idempotent
 	wg.Wait()
+}
+
+func TestRetentionCappedAt30DaysAndAutoPruned(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ql, err := OpenQueryLogStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ql.Close()
+
+	// Requesting 365 days must be capped at MaxRetentionDays (30).
+	c := New(100, 365, st, false)
+	defer c.Close()
+	c.SetQueryLogStore(ql, 365)
+
+	if c.retention != MaxRetentionDays {
+		t.Fatalf("expected stats retention capped at %d, got %d", MaxRetentionDays, c.retention)
+	}
+	if c.qlRetentionDays != MaxRetentionDays {
+		t.Fatalf("expected querylog retention capped at %d, got %d", MaxRetentionDays, c.qlRetentionDays)
+	}
+
+	now := time.Now().UTC()
+	oldTs := now.AddDate(0, 0, -35)
+	recentTs := now.AddDate(0, 0, -5)
+
+	// Insert an old (35d) and recent (5d) time-series rollup + query log row.
+	if err := st.UpsertTimeSeriesRollup(ctx, "1d", store.TimeSeriesBucket{Timestamp: oldTs.Truncate(24 * time.Hour), TotalQueries: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertTimeSeriesRollup(ctx, "1d", store.TimeSeriesBucket{Timestamp: recentTs.Truncate(24 * time.Hour), TotalQueries: 20}); err != nil {
+		t.Fatal(err)
+	}
+	ql.Enqueue(QueryEvent{Timestamp: oldTs, Domain: "old.example.com.", Type: "A", Client: "10.0.0.1", Protocol: "udp", Status: StatusCached, Rcode: "NOERROR"})
+	ql.Enqueue(QueryEvent{Timestamp: recentTs, Domain: "recent.example.com.", Type: "A", Client: "10.0.0.1", Protocol: "udp", Status: StatusCached, Rcode: "NOERROR"})
+	ql.Flush()
+
+	c.PruneExpired(ctx)
+
+	rollups, err := st.QueryTimeSeriesRollup(ctx, "1d", now.AddDate(-2, 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rollups) != 1 || rollups[0].TotalQueries != 20 {
+		t.Fatalf("expected only recent rollup to remain after 30d prune, got %+v", rollups)
+	}
+
+	rows, err := ql.Query(ctx, QueryLogFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Domain != "recent.example.com." {
+		t.Fatalf("expected only recent querylog row to remain after 30d prune, got %+v", rows)
+	}
 }
 
 func BenchmarkCollectorRecordWithPrometheus(b *testing.B) {
