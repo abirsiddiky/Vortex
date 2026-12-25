@@ -30,6 +30,7 @@ import (
 	"github.com/vortex-dns/vortex/internal/server"
 	"github.com/vortex-dns/vortex/internal/stats"
 	"github.com/vortex-dns/vortex/internal/store"
+	"github.com/vortex-dns/vortex/internal/sysnotify"
 )
 
 var (
@@ -136,10 +137,6 @@ func newServeCmd(cfgPath *string) *cobra.Command {
 			if cfg.Storage.DSN != "" && cfg.Storage.DSN != ":memory:" {
 				flt.SetCacheDir(filepath.Join(filepath.Dir(cfg.Storage.DSN), "lists"))
 			}
-			if err := flt.Reload(ctx); err != nil {
-				logger.Warn("initial filter reload error", "err", err)
-			}
-			flt.StartAutoUpdater(ctx)
 
 			auth := authority.New(cfg.Authority, st, logger.With("component", "authority"))
 			if err := auth.Reload(ctx); err != nil {
@@ -205,6 +202,9 @@ func newServeCmd(cfgPath *string) *cobra.Command {
 
 			// 3. Query pipeline & DNS listeners
 			pipe := server.NewPipeline(guard, flt, auth, dnsCache, res, collector, cfg.Cache.Enabled, cfg.DNS.MaxInflight)
+			pipe.SetLogger(logger.With("component", "pipeline"))
+			pipe.SetOutboundDialer(outboundDialer)
+			pipe.SetAAAAPolicy(cfg.DNS.AAAAPolicy)
 			dnsSrv := server.New(cfg.DNS, pipe, logger.With("component", "dns"))
 			if err := dnsSrv.Start(ctx); err != nil {
 				return fmt.Errorf("start DNS listeners: %w", err)
@@ -244,15 +244,32 @@ func newServeCmd(cfgPath *string) *cobra.Command {
 					Resolver:   res,
 					Guard:      guard,
 					Stats:      collector,
-					Cluster:    clusterMgr,
-					DoHHandler: dnsSrv.DoHHandler(),
-					Version:    version,
+					Cluster:            clusterMgr,
+					DoHHandler:         dnsSrv.DoHHandler(),
+					OnAAAAPolicyChange: pipe.SetAAAAPolicy,
+					Version:            version,
 					Logger:     logger.With("component", "api"),
 				})
 				if err := apiSrv.Start(ctx); err != nil {
 					return fmt.Errorf("start API server: %w", err)
 				}
 			}
+
+			// Notify systemd READY=1 immediately once DNS and API listeners are bound (no-op on OpenRC/rc.d/Windows).
+			if sent, nerr := sysnotify.NotifyReady(); nerr != nil {
+				logger.Warn("sd_notify READY=1 failed", "err", nerr)
+			} else if sent {
+				logger.Info("sd_notify READY=1 sent")
+			}
+
+			// Compile saved disk blocklists in the background while DNS is already serving fail-open.
+			go func() {
+				if err := flt.Reload(ctx); err != nil {
+					logger.Warn("initial background filter reload error", "err", err)
+					flt.SetLoading(false)
+				}
+				flt.StartAutoUpdater(ctx)
+			}()
 
 			// Hot-reload on SIGHUP (Unix) without dropping DNS queries.
 			watchReloadSignal(func() {

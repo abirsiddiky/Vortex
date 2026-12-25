@@ -2185,7 +2185,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=120s
 User=vortex
 Group=vortex
 ExecStart=${BIN_PATH} serve -c ${CONF_DIR}/vortex.yaml

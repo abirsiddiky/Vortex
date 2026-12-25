@@ -5,7 +5,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=120s
 User=vortex
 Group=vortex
 ExecStart=/usr/local/bin/vortex serve -c /etc/vortex/vortex.yaml
