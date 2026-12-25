@@ -32,8 +32,10 @@ type qlClientKey struct {
 // lookup tables (ql_domains, ql_clients, ql_upstreams), async 500ms/500-row batched
 // transactions, indexed keyset cursor pagination, and chunked retention pruning.
 type QueryLogStore struct {
-	db  *sql.DB
-	dsn string
+	db      *sql.DB
+	writeDB *sql.DB
+	writeMu sync.Mutex
+	dsn     string
 
 	// Single writer goroutine & non-blocking ingress queue.
 	writeCh    chan QueryEvent
@@ -55,7 +57,8 @@ type QueryLogStore struct {
 // OpenQueryLogStore opens (or initializes) a dedicated WAL-mode SQLite querylog database.
 // Pass ":memory:" for ephemeral in-memory testing.
 func OpenQueryLogStore(dsn string) (*QueryLogStore, error) {
-	if dsn != ":memory:" && !strings.HasPrefix(dsn, "file:") {
+	inMem := dsn == ":memory:" || strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory")
+	if !inMem && !strings.HasPrefix(dsn, "file:") {
 		if dir := filepath.Dir(dsn); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o750); err != nil {
 				return nil, fmt.Errorf("create querylog dir: %w", err)
@@ -63,35 +66,53 @@ func OpenQueryLogStore(dsn string) (*QueryLogStore, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", dsn)
+	openDSN := dsn
+	if !inMem {
+		const params = "_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(16777216)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)"
+		if strings.ContainsRune(openDSN, '?') {
+			openDSN += "&" + params
+		} else {
+			openDSN += "?" + params
+		}
+	}
+
+	writeDB, err := sql.Open("sqlite", openDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open querylog sqlite: %w", err)
+		return nil, fmt.Errorf("open querylog sqlite writer: %w", err)
 	}
-	if dsn == ":memory:" {
-		db.SetMaxOpenConns(1)
-	} else {
-		db.SetMaxOpenConns(4)
-	}
-	db.SetMaxIdleConns(2)
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
 
 	pragmas := []string{
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA wal_autocheckpoint=1000;",
 		"PRAGMA journal_size_limit=16777216;",
-		"PRAGMA busy_timeout=5000;",
+		"PRAGMA busy_timeout=10000;",
 		"PRAGMA temp_store=MEMORY;",
 		"PRAGMA cache_size=-16000;",
 	}
 	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
+		if _, err := writeDB.Exec(p); err != nil {
+			_ = writeDB.Close()
 			return nil, fmt.Errorf("querylog pragma %q: %w", p, err)
 		}
 	}
 
+	readDB := writeDB
+	if !inMem {
+		readDB, err = sql.Open("sqlite", openDSN)
+		if err != nil {
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("open querylog sqlite reader: %w", err)
+		}
+		readDB.SetMaxOpenConns(4)
+		readDB.SetMaxIdleConns(2)
+	}
+
 	ql := &QueryLogStore{
-		db:          db,
+		db:          readDB,
+		writeDB:     writeDB,
 		dsn:         dsn,
 		writeCh:     make(chan QueryEvent, qlWriteChanCap),
 		flushCh:     make(chan chan struct{}, 16),
@@ -102,7 +123,7 @@ func OpenQueryLogStore(dsn string) (*QueryLogStore, error) {
 		upstreamIDs: make(map[string]int64, 64),
 	}
 	if err := ql.migrate(); err != nil {
-		_ = db.Close()
+		_ = ql.Close()
 		return nil, err
 	}
 	go ql.writerLoop()
@@ -149,7 +170,7 @@ CREATE INDEX IF NOT EXISTS idx_ql_client_ts ON query_log(client_ref_id, ts_ms DE
 CREATE INDEX IF NOT EXISTS idx_ql_domain_ts ON query_log(domain_id, ts_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ql_status_ts ON query_log(status, ts_ms DESC, id DESC);
 `
-	_, err := ql.db.Exec(schema)
+	_, err := ql.writeDB.Exec(schema)
 	return err
 }
 
@@ -191,7 +212,12 @@ func (ql *QueryLogStore) Close() error {
 		ql.closedFlag.Store(true)
 		close(ql.stopCh)
 		<-ql.closed
-		closeErr = ql.db.Close()
+		if ql.writeDB != nil && ql.writeDB != ql.db {
+			closeErr = ql.writeDB.Close()
+		}
+		if err := ql.db.Close(); err != nil && closeErr == nil {
+			closeErr = err
+		}
 	})
 	return closeErr
 }
@@ -274,10 +300,13 @@ func (ql *QueryLogStore) writerLoop() {
 }
 
 func (ql *QueryLogStore) commitBatch(events []QueryEvent) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	tx, err := ql.db.BeginTx(ctx, nil)
+	ql.writeMu.Lock()
+	defer ql.writeMu.Unlock()
+
+	tx, err := ql.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -515,11 +544,13 @@ func (ql *QueryLogStore) PruneBeforeChunked(ctx context.Context, before time.Tim
 		if ctx.Err() != nil {
 			return totalDeleted, chunks, ctx.Err()
 		}
-		res, err := ql.db.ExecContext(ctx, `
+		ql.writeMu.Lock()
+		res, err := ql.writeDB.ExecContext(ctx, `
 			DELETE FROM query_log
 			WHERE id IN (
 				SELECT id FROM query_log WHERE ts_ms < ? LIMIT ?
 			)`, cutoffMs, chunkSize)
+		ql.writeMu.Unlock()
 		if err != nil {
 			return totalDeleted, chunks, err
 		}

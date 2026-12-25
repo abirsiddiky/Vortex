@@ -6,22 +6,44 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
 // SQLiteStore implements Store backed by pure-Go SQLite (modernc.org/sqlite).
+// Reads run on a bounded reader pool (db) while all writes are serialized through
+// a single dedicated writer handle (writeDB, MaxOpenConns=1) with SQLITE_BUSY retry.
 type SQLiteStore struct {
-	db *sql.DB
+	db      *sql.DB
+	writeDB *sql.DB
+	writeMu sync.Mutex
+}
+
+func isMemorySQLiteDSN(dsn string) bool {
+	return dsn == ":memory:" || strings.Contains(dsn, ":memory:") || strings.Contains(dsn, "mode=memory")
+}
+
+func sqliteDSNWithPragmas(dsn string) string {
+	if isMemorySQLiteDSN(dsn) {
+		return dsn
+	}
+	const params = "_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=wal_autocheckpoint(1000)&_pragma=journal_size_limit(16777216)&_pragma=temp_store(MEMORY)"
+	if strings.ContainsRune(dsn, '?') {
+		return dsn + "&" + params
+	}
+	return dsn + "?" + params
 }
 
 // OpenSQLite opens (or creates) a SQLite database at dsn and runs schema migrations.
 func OpenSQLite(dsn string, maxOpenConns int) (*SQLiteStore, error) {
-	if dsn != ":memory:" && !strings.HasPrefix(dsn, "file:") {
+	inMem := isMemorySQLiteDSN(dsn)
+	if !inMem && !strings.HasPrefix(dsn, "file:") {
 		dir := filepath.Dir(dsn)
 		if dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -29,19 +51,18 @@ func OpenSQLite(dsn string, maxOpenConns int) (*SQLiteStore, error) {
 			}
 		}
 	}
-	db, err := sql.Open("sqlite", dsn)
+
+	openDSN := sqliteDSNWithPragmas(dsn)
+	writeDB, err := sql.Open("sqlite", openDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
 	}
-	if maxOpenConns <= 0 {
-		maxOpenConns = 1
-	}
-	// Pure-Go sqlite works best with a bounded pool + busy_timeout + WAL.
-	db.SetMaxOpenConns(maxOpenConns)
-	db.SetMaxIdleConns(maxOpenConns)
+	// Dedicated single-connection writer eliminates reader-to-writer SQLITE_BUSY upgrade deadlocks.
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
 
 	pragmas := []string{
-		"PRAGMA busy_timeout=5000;",
+		"PRAGMA busy_timeout=10000;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA wal_autocheckpoint=1000;",
@@ -50,18 +71,123 @@ func OpenSQLite(dsn string, maxOpenConns int) (*SQLiteStore, error) {
 		"PRAGMA temp_store=MEMORY;",
 	}
 	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
+		if _, err := writeDB.Exec(p); err != nil {
+			_ = writeDB.Close()
 			return nil, fmt.Errorf("sqlite pragma %q: %w", p, err)
 		}
 	}
 
-	s := &SQLiteStore{db: db}
+	readDB := writeDB
+	if !inMem {
+		readDB, err = sql.Open("sqlite", openDSN)
+		if err != nil {
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		if maxOpenConns <= 0 {
+			maxOpenConns = 4
+		}
+		readDB.SetMaxOpenConns(maxOpenConns)
+		readDB.SetMaxIdleConns(maxOpenConns)
+		if err := readDB.Ping(); err != nil {
+			_ = readDB.Close()
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("ping sqlite reader: %w", err)
+		}
+	}
+
+	s := &SQLiteStore{db: readDB, writeDB: writeDB}
 	if err := s.migrate(); err != nil {
-		_ = db.Close()
+		_ = s.Close()
 		return nil, fmt.Errorf("sqlite migrate: %w", err)
 	}
 	return s, nil
+}
+
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked") || strings.Contains(msg, "database table is locked")
+}
+
+func retryBackoffSleep(ctx context.Context, attempt int) error {
+	base := time.Duration(15<<attempt) * time.Millisecond
+	if base > 400*time.Millisecond {
+		base = 400 * time.Millisecond
+	}
+	jitter := time.Duration(rand.Int64N(int64(base/2 + 1)))
+	t := time.NewTimer(base + jitter)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (s *SQLiteStore) execWrite(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var (
+		res sql.Result
+		err error
+	)
+	for attempt := 0; attempt < 6; attempt++ {
+		res, err = s.writeDB.ExecContext(ctx, query, args...)
+		if err == nil || !isSQLiteBusyErr(err) {
+			return res, err
+		}
+		if serr := retryBackoffSleep(ctx, attempt); serr != nil {
+			return nil, err
+		}
+	}
+	return res, err
+}
+
+func (s *SQLiteStore) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var lastErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		tx, err := s.writeDB.BeginTx(ctx, nil)
+		if err != nil {
+			if !isSQLiteBusyErr(err) {
+				return err
+			}
+			lastErr = err
+			if serr := retryBackoffSleep(ctx, attempt); serr != nil {
+				return lastErr
+			}
+			continue
+		}
+		err = fn(tx)
+		if err != nil {
+			_ = tx.Rollback()
+			if !isSQLiteBusyErr(err) {
+				return err
+			}
+			lastErr = err
+			if serr := retryBackoffSleep(ctx, attempt); serr != nil {
+				return lastErr
+			}
+			continue
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			if !isSQLiteBusyErr(cerr) {
+				return cerr
+			}
+			lastErr = cerr
+			if serr := retryBackoffSleep(ctx, attempt); serr != nil {
+				return lastErr
+			}
+			continue
+		}
+		return nil
+	}
+	return lastErr
 }
 
 func (s *SQLiteStore) migrate() error {
@@ -280,27 +406,28 @@ CREATE TABLE IF NOT EXISTS settings (
 	value TEXT NOT NULL
 );
 `
-	if _, err := s.db.Exec(schema); err != nil {
+	if _, err := s.writeDB.Exec(schema); err != nil {
 		return err
 	}
 	// Idempotent column migrations for existing databases.
-	_, _ = s.db.Exec(`ALTER TABLE zones ADD COLUMN tsig_key_name TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN list_type TEXT NOT NULL DEFAULT 'block'`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN etag TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN state TEXT NOT NULL DEFAULT 'idle'`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN last_success_at DATETIME`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN last_attempt_at DATETIME`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN next_retry_at DATETIME`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN last_error_friendly TEXT NOT NULL DEFAULT ''`)
-	_, _ = s.db.Exec(`ALTER TABLE blocklists ADD COLUMN consec_failures INTEGER NOT NULL DEFAULT 0`)
-	_, _ = s.db.Exec(`ALTER TABLE client_policies ADD COLUMN blocked_services_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE zones ADD COLUMN tsig_key_name TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN list_type TEXT NOT NULL DEFAULT 'block'`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN etag TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN last_modified TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN state TEXT NOT NULL DEFAULT 'idle'`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN last_success_at DATETIME`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN last_attempt_at DATETIME`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN next_retry_at DATETIME`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN last_error_friendly TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE blocklists ADD COLUMN consec_failures INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE client_policies ADD COLUMN aaaa_policy TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.writeDB.Exec(`ALTER TABLE client_policies ADD COLUMN blocked_services_json TEXT NOT NULL DEFAULT '[]'`)
 	// Ensure protected Default group 0 exists and backfill legacy rows into WITHOUT ROWID junctions.
-	_, _ = s.db.Exec(`INSERT OR IGNORE INTO filter_groups (id, name, description, enabled) VALUES (0, 'Default', 'Default filter group applied to unassigned clients', 1)`)
-	_, _ = s.db.Exec(`INSERT OR IGNORE INTO blocklist_groups (blocklist_id, group_id) SELECT id, 0 FROM blocklists WHERE id NOT IN (SELECT blocklist_id FROM blocklist_groups)`)
-	_, _ = s.db.Exec(`INSERT OR IGNORE INTO filter_rule_groups (rule_id, group_id) SELECT id, CASE WHEN EXISTS(SELECT 1 FROM filter_groups WHERE id = filter_rules.group_id) THEN filter_rules.group_id ELSE 0 END FROM filter_rules WHERE id NOT IN (SELECT rule_id FROM filter_rule_groups)`)
-	_, _ = s.db.Exec(`INSERT OR IGNORE INTO client_groups (client_id, group_id) SELECT id, CASE WHEN EXISTS(SELECT 1 FROM filter_groups WHERE id = client_policies.group_id) THEN client_policies.group_id ELSE 0 END FROM client_policies WHERE id NOT IN (SELECT client_id FROM client_groups)`)
+	_, _ = s.writeDB.Exec(`INSERT OR IGNORE INTO filter_groups (id, name, description, enabled) VALUES (0, 'Default', 'Default filter group applied to unassigned clients', 1)`)
+	_, _ = s.writeDB.Exec(`INSERT OR IGNORE INTO blocklist_groups (blocklist_id, group_id) SELECT id, 0 FROM blocklists WHERE id NOT IN (SELECT blocklist_id FROM blocklist_groups)`)
+	_, _ = s.writeDB.Exec(`INSERT OR IGNORE INTO filter_rule_groups (rule_id, group_id) SELECT id, CASE WHEN EXISTS(SELECT 1 FROM filter_groups WHERE id = filter_rules.group_id) THEN filter_rules.group_id ELSE 0 END FROM filter_rules WHERE id NOT IN (SELECT rule_id FROM filter_rule_groups)`)
+	_, _ = s.writeDB.Exec(`INSERT OR IGNORE INTO client_groups (client_id, group_id) SELECT id, CASE WHEN EXISTS(SELECT 1 FROM filter_groups WHERE id = client_policies.group_id) THEN client_policies.group_id ELSE 0 END FROM client_policies WHERE id NOT IN (SELECT client_id FROM client_groups)`)
 	return nil
 }
 
@@ -309,7 +436,17 @@ func (s *SQLiteStore) Ping(ctx context.Context) error {
 }
 
 func (s *SQLiteStore) Close() error {
-	return s.db.Close()
+	var err1, err2 error
+	if s.writeDB != nil && s.writeDB != s.db {
+		err1 = s.writeDB.Close()
+	}
+	if s.db != nil {
+		err2 = s.db.Close()
+	}
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }
 
 func marshalStringSlice(in []string) string {
@@ -438,7 +575,7 @@ func (s *SQLiteStore) CreateZone(ctx context.Context, z *Zone) error {
 	if z.MinTTL == 0 {
 		z.MinTTL = 300
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO zones (name, type, view, serial, primary_ns, admin_email, refresh, retry, expire, min_ttl,
 		                   master_addr, allow_transfer_json, notify_targets_json, tsig_key_name, dnssec_enabled, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -461,7 +598,7 @@ func (s *SQLiteStore) CreateZone(ctx context.Context, z *Zone) error {
 
 func (s *SQLiteStore) UpdateZone(ctx context.Context, z *Zone) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		UPDATE zones
 		SET name=?, type=?, view=?, serial=?, primary_ns=?, admin_email=?, refresh=?, retry=?, expire=?, min_ttl=?,
 		    master_addr=?, allow_transfer_json=?, notify_targets_json=?, tsig_key_name=?, dnssec_enabled=?, updated_at=?
@@ -482,7 +619,7 @@ func (s *SQLiteStore) UpdateZone(ctx context.Context, z *Zone) error {
 }
 
 func (s *SQLiteStore) DeleteZone(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM zones WHERE id=?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM zones WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -544,7 +681,7 @@ func (s *SQLiteStore) CreateRecord(ctx context.Context, r *Record) error {
 	if r.TTL == 0 {
 		r.TTL = 300
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO records (zone_id, name, type, ttl, value, priority, weight, port, disabled, comment, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ZoneID, r.Name, strings.ToUpper(r.Type), r.TTL, r.Value, r.Priority, r.Weight, r.Port,
@@ -562,7 +699,7 @@ func (s *SQLiteStore) CreateRecord(ctx context.Context, r *Record) error {
 
 func (s *SQLiteStore) UpdateRecord(ctx context.Context, r *Record) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		UPDATE records
 		SET name=?, type=?, ttl=?, value=?, priority=?, weight=?, port=?, disabled=?, comment=?, updated_at=?
 		WHERE id=?`,
@@ -581,7 +718,7 @@ func (s *SQLiteStore) UpdateRecord(ctx context.Context, r *Record) error {
 }
 
 func (s *SQLiteStore) DeleteRecord(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM records WHERE id=?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM records WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -593,36 +730,30 @@ func (s *SQLiteStore) DeleteRecord(ctx context.Context, id int64) error {
 }
 
 func (s *SQLiteStore) ReplaceZoneRecords(ctx context.Context, zoneID int64, serial uint32, records []Record) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	if _, err := tx.ExecContext(ctx, `DELETE FROM records WHERE zone_id = ?`, zoneID); err != nil {
-		return err
-	}
-	now := time.Now().UTC()
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO records (zone_id, name, type, ttl, value, priority, weight, port, disabled, comment, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for _, r := range records {
-		if _, err := stmt.ExecContext(ctx,
-			zoneID, r.Name, strings.ToUpper(r.Type), r.TTL, r.Value, r.Priority, r.Weight, r.Port,
-			boolToInt(r.Disabled), r.Comment, now, now,
-		); err != nil {
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM records WHERE zone_id = ?`, zoneID); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE zones SET serial = ?, updated_at = ? WHERE id = ?`, serial, now, zoneID); err != nil {
+		now := time.Now().UTC()
+		stmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO records (zone_id, name, type, ttl, value, priority, weight, port, disabled, comment, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+
+		for _, r := range records {
+			if _, err := stmt.ExecContext(ctx,
+				zoneID, r.Name, strings.ToUpper(r.Type), r.TTL, r.Value, r.Priority, r.Weight, r.Port,
+				boolToInt(r.Disabled), r.Comment, now, now,
+			); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE zones SET serial = ?, updated_at = ? WHERE id = ?`, serial, now, zoneID)
 		return err
-	}
-	return tx.Commit()
+	})
 }
 
 // --- Zone Changes (IXFR journal) ---
@@ -631,25 +762,22 @@ func (s *SQLiteStore) AppendZoneChanges(ctx context.Context, changes []ZoneChang
 	if len(changes) == 0 {
 		return nil
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	now := time.Now().UTC()
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO zone_changes (zone_id, from_serial, to_serial, action, record_name, record_type, record_ttl, record_data, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, c := range changes {
-		if _, err := stmt.ExecContext(ctx, c.ZoneID, c.FromSerial, c.ToSerial, c.Action, c.RecordName, c.RecordType, c.RecordTTL, c.RecordData, now); err != nil {
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC()
+		stmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO zone_changes (zone_id, from_serial, to_serial, action, record_name, record_type, record_ttl, record_data, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		defer stmt.Close()
+		for _, c := range changes {
+			if _, err := stmt.ExecContext(ctx, c.ZoneID, c.FromSerial, c.ToSerial, c.Action, c.RecordName, c.RecordType, c.RecordTTL, c.RecordData, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteStore) ListZoneChangesSince(ctx context.Context, zoneID int64, fromSerial uint32) ([]ZoneChange, error) {
@@ -696,7 +824,7 @@ func (s *SQLiteStore) ListDNSSECKeys(ctx context.Context, zoneID int64) ([]DNSSE
 
 func (s *SQLiteStore) SaveDNSSECKey(ctx context.Context, k *DNSSECKey) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO dnssec_keys (zone_id, key_tag, algorithm, flags, private_pem, public_key, ds_record, active, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		k.ZoneID, k.KeyTag, k.Algorithm, k.Flags, k.PrivatePEM, k.PublicKey, k.DSRecord, boolToInt(k.Active), now,
@@ -751,7 +879,7 @@ func (s *SQLiteStore) GetFilterGroup(ctx context.Context, id int64) (*FilterGrou
 
 func (s *SQLiteStore) CreateFilterGroup(ctx context.Context, g *FilterGroup) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO filter_groups (name, description, enabled, created_at)
 		VALUES (?, ?, ?, ?)`,
 		g.Name, g.Description, boolToInt(g.Enabled), now,
@@ -769,7 +897,7 @@ func (s *SQLiteStore) CreateFilterGroup(ctx context.Context, g *FilterGroup) err
 }
 
 func (s *SQLiteStore) UpdateFilterGroup(ctx context.Context, g *FilterGroup) error {
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		UPDATE filter_groups SET name=?, description=?, enabled=? WHERE id=?`,
 		g.Name, g.Description, boolToInt(g.Enabled), g.ID,
 	)
@@ -790,7 +918,7 @@ func (s *SQLiteStore) DeleteFilterGroup(ctx context.Context, id int64) error {
 	if id == 0 {
 		return ErrProtected
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM filter_groups WHERE id=?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM filter_groups WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -973,32 +1101,27 @@ func (s *SQLiteStore) CreateBlocklist(ctx context.Context, b *Blocklist) error {
 	}
 	b.GroupIDs = normalizeGroupIDs(b.GroupIDs, 0)
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx, `
-		INSERT INTO blocklists (name, url, format, list_type, enabled, state, rule_count, etag, last_modified, sha256,
-		                        last_updated, last_success_at, last_attempt_at, next_retry_at, last_error, last_error_friendly,
-		                        consec_failures, content, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		b.Name, b.URL, b.Format, b.ListType, boolToInt(b.Enabled), b.State, b.RuleCount,
-		b.ETag, b.LastModified, b.SHA256, b.LastUpdated, b.LastSuccessAt, b.LastAttemptAt, b.NextRetryAt,
-		b.LastError, b.LastErrorFriendly, b.ConsecFailures, b.Content, now,
-	)
-	if err != nil {
-		if isUniqueErr(err) {
-			return ErrConflict
+	var id int64
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO blocklists (name, url, format, list_type, enabled, state, rule_count, etag, last_modified, sha256,
+			                        last_updated, last_success_at, last_attempt_at, next_retry_at, last_error, last_error_friendly,
+			                        consec_failures, content, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			b.Name, b.URL, b.Format, b.ListType, boolToInt(b.Enabled), b.State, b.RuleCount,
+			b.ETag, b.LastModified, b.SHA256, b.LastUpdated, b.LastSuccessAt, b.LastAttemptAt, b.NextRetryAt,
+			b.LastError, b.LastErrorFriendly, b.ConsecFailures, b.Content, now,
+		)
+		if err != nil {
+			if isUniqueErr(err) {
+				return ErrConflict
+			}
+			return err
 		}
-		return err
-	}
-	id, _ := res.LastInsertId()
-	if err := s.setJunctionGroups(ctx, tx, "blocklist_groups", "blocklist_id", id, b.GroupIDs); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
+		id, _ = res.LastInsertId()
+		return s.setJunctionGroups(ctx, tx, "blocklist_groups", "blocklist_id", id, b.GroupIDs)
+	})
+	if err != nil {
 		return err
 	}
 	b.ID = id
@@ -1012,39 +1135,35 @@ func (s *SQLiteStore) UpdateBlocklist(ctx context.Context, b *Blocklist) error {
 	} else {
 		b.ListType = "allow"
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE blocklists SET name=?, url=?, format=?, list_type=?, enabled=?, state=?, rule_count=?, etag=?, last_modified=?, sha256=?,
-		                      last_updated=?, last_success_at=?, last_attempt_at=?, next_retry_at=?, last_error=?, last_error_friendly=?,
-		                      consec_failures=?, content=?
-		WHERE id=?`,
-		b.Name, b.URL, b.Format, b.ListType, boolToInt(b.Enabled), b.State, b.RuleCount,
-		b.ETag, b.LastModified, b.SHA256, b.LastUpdated, b.LastSuccessAt, b.LastAttemptAt, b.NextRetryAt,
-		b.LastError, b.LastErrorFriendly, b.ConsecFailures, b.Content, b.ID,
-	)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	if len(b.GroupIDs) > 0 {
-		b.GroupIDs = normalizeGroupIDs(b.GroupIDs, 0)
-		if err := s.setJunctionGroups(ctx, tx, "blocklist_groups", "blocklist_id", b.ID, b.GroupIDs); err != nil {
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE blocklists SET name=?, url=?, format=?, list_type=?, enabled=?, state=?, rule_count=?, etag=?, last_modified=?, sha256=?,
+			                      last_updated=?, last_success_at=?, last_attempt_at=?, next_retry_at=?, last_error=?, last_error_friendly=?,
+			                      consec_failures=?, content=?
+			WHERE id=?`,
+			b.Name, b.URL, b.Format, b.ListType, boolToInt(b.Enabled), b.State, b.RuleCount,
+			b.ETag, b.LastModified, b.SHA256, b.LastUpdated, b.LastSuccessAt, b.LastAttemptAt, b.NextRetryAt,
+			b.LastError, b.LastErrorFriendly, b.ConsecFailures, b.Content, b.ID,
+		)
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		if len(b.GroupIDs) > 0 {
+			b.GroupIDs = normalizeGroupIDs(b.GroupIDs, 0)
+			if err := s.setJunctionGroups(ctx, tx, "blocklist_groups", "blocklist_id", b.ID, b.GroupIDs); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *SQLiteStore) DeleteBlocklist(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM blocklists WHERE id=?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM blocklists WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -1096,25 +1215,20 @@ func (s *SQLiteStore) CreateFilterRule(ctx context.Context, r *FilterRule) error
 	r.GroupIDs = normalizeGroupIDs(r.GroupIDs, r.GroupID)
 	r.GroupID = r.GroupIDs[0]
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	var id int64
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO filter_rules (action, pattern, match_type, group_id, comment, enabled, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			r.Action, r.Pattern, r.MatchType, r.GroupID, r.Comment, boolToInt(r.Enabled), now,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ = res.LastInsertId()
+		return s.setJunctionGroups(ctx, tx, "filter_rule_groups", "rule_id", id, r.GroupIDs)
+	})
 	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx, `
-		INSERT INTO filter_rules (action, pattern, match_type, group_id, comment, enabled, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		r.Action, r.Pattern, r.MatchType, r.GroupID, r.Comment, boolToInt(r.Enabled), now,
-	)
-	if err != nil {
-		return err
-	}
-	id, _ := res.LastInsertId()
-	if err := s.setJunctionGroups(ctx, tx, "filter_rule_groups", "rule_id", id, r.GroupIDs); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
 		return err
 	}
 	r.ID = id
@@ -1126,31 +1240,24 @@ func (s *SQLiteStore) UpdateFilterRule(ctx context.Context, r *FilterRule) error
 	r.GroupIDs = normalizeGroupIDs(r.GroupIDs, r.GroupID)
 	r.GroupID = r.GroupIDs[0]
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE filter_rules SET action=?, pattern=?, match_type=?, group_id=?, comment=?, enabled=? WHERE id=?`,
-		r.Action, r.Pattern, r.MatchType, r.GroupID, r.Comment, boolToInt(r.Enabled), r.ID,
-	)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	if err := s.setJunctionGroups(ctx, tx, "filter_rule_groups", "rule_id", r.ID, r.GroupIDs); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE filter_rules SET action=?, pattern=?, match_type=?, group_id=?, comment=?, enabled=? WHERE id=?`,
+			r.Action, r.Pattern, r.MatchType, r.GroupID, r.Comment, boolToInt(r.Enabled), r.ID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return s.setJunctionGroups(ctx, tx, "filter_rule_groups", "rule_id", r.ID, r.GroupIDs)
+	})
 }
 
 func (s *SQLiteStore) DeleteFilterRule(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM filter_rules WHERE id=?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM filter_rules WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -1186,7 +1293,7 @@ func (s *SQLiteStore) ListDNSRewrites(ctx context.Context) ([]DNSRewrite, error)
 
 func (s *SQLiteStore) CreateDNSRewrite(ctx context.Context, rw *DNSRewrite) error {
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO dns_rewrites (domain, answer, comment, enabled, created_at)
 		VALUES (?, ?, ?, ?, ?)`,
 		strings.ToLower(strings.TrimSpace(rw.Domain)), strings.TrimSpace(rw.Answer), rw.Comment, boolToInt(rw.Enabled), now,
@@ -1201,7 +1308,7 @@ func (s *SQLiteStore) CreateDNSRewrite(ctx context.Context, rw *DNSRewrite) erro
 }
 
 func (s *SQLiteStore) UpdateDNSRewrite(ctx context.Context, rw *DNSRewrite) error {
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		UPDATE dns_rewrites SET domain=?, answer=?, comment=?, enabled=? WHERE id=?`,
 		strings.ToLower(strings.TrimSpace(rw.Domain)), strings.TrimSpace(rw.Answer), rw.Comment, boolToInt(rw.Enabled), rw.ID,
 	)
@@ -1216,7 +1323,7 @@ func (s *SQLiteStore) UpdateDNSRewrite(ctx context.Context, rw *DNSRewrite) erro
 }
 
 func (s *SQLiteStore) DeleteDNSRewrite(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM dns_rewrites WHERE id=?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM dns_rewrites WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -1236,7 +1343,7 @@ func (s *SQLiteStore) ListClientPolicies(ctx context.Context) ([]ClientPolicy, e
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, identifier, group_id, filtering_enabled, safe_search,
-		       parental_categories_json, blocked_services_json, block_mode, custom_upstreams_json, created_at, updated_at
+		       parental_categories_json, blocked_services_json, block_mode, aaaa_policy, custom_upstreams_json, created_at, updated_at
 		FROM client_policies ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -1247,7 +1354,7 @@ func (s *SQLiteStore) ListClientPolicies(ctx context.Context) ([]ClientPolicy, e
 		var p ClientPolicy
 		var filt, safe int
 		var parentalJSON, servicesJSON, upstreamsJSON string
-		if err := rows.Scan(&p.ID, &p.Name, &p.Identifier, &p.GroupID, &filt, &safe, &parentalJSON, &servicesJSON, &p.BlockMode, &upstreamsJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Identifier, &p.GroupID, &filt, &safe, &parentalJSON, &servicesJSON, &p.BlockMode, &p.AAAAPolicy, &upstreamsJSON, &p.CreatedAt, &p.UpdatedAt); err != nil {
 			return nil, err
 		}
 		p.FilteringEnabled = filt != 0
@@ -1271,30 +1378,25 @@ func (s *SQLiteStore) CreateClientPolicy(ctx context.Context, p *ClientPolicy) e
 	p.GroupIDs = normalizeGroupIDs(p.GroupIDs, p.GroupID)
 	p.GroupID = p.GroupIDs[0]
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx, `
-		INSERT INTO client_policies (name, identifier, group_id, filtering_enabled, safe_search,
-		                             parental_categories_json, blocked_services_json, block_mode, custom_upstreams_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.Name, p.Identifier, p.GroupID, boolToInt(p.FilteringEnabled), boolToInt(p.SafeSearch),
-		marshalStringSlice(p.ParentalCategories), marshalStringSlice(p.BlockedServices), p.BlockMode, marshalStringSlice(p.CustomUpstreams), now, now,
-	)
-	if err != nil {
-		if isUniqueErr(err) {
-			return ErrConflict
+	var id int64
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO client_policies (name, identifier, group_id, filtering_enabled, safe_search,
+			                             parental_categories_json, blocked_services_json, block_mode, aaaa_policy, custom_upstreams_json, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.Name, p.Identifier, p.GroupID, boolToInt(p.FilteringEnabled), boolToInt(p.SafeSearch),
+			marshalStringSlice(p.ParentalCategories), marshalStringSlice(p.BlockedServices), p.BlockMode, p.AAAAPolicy, marshalStringSlice(p.CustomUpstreams), now, now,
+		)
+		if err != nil {
+			if isUniqueErr(err) {
+				return ErrConflict
+			}
+			return err
 		}
-		return err
-	}
-	id, _ := res.LastInsertId()
-	if err := s.setJunctionGroups(ctx, tx, "client_groups", "client_id", id, p.GroupIDs); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
+		id, _ = res.LastInsertId()
+		return s.setJunctionGroups(ctx, tx, "client_groups", "client_id", id, p.GroupIDs)
+	})
+	if err != nil {
 		return err
 	}
 	p.ID = id
@@ -1308,31 +1410,25 @@ func (s *SQLiteStore) UpdateClientPolicy(ctx context.Context, p *ClientPolicy) e
 	p.GroupIDs = normalizeGroupIDs(p.GroupIDs, p.GroupID)
 	p.GroupID = p.GroupIDs[0]
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE client_policies
+			SET name=?, identifier=?, group_id=?, filtering_enabled=?, safe_search=?,
+			    parental_categories_json=?, blocked_services_json=?, block_mode=?, aaaa_policy=?, custom_upstreams_json=?, updated_at=?
+			WHERE id=?`,
+			p.Name, p.Identifier, p.GroupID, boolToInt(p.FilteringEnabled), boolToInt(p.SafeSearch),
+			marshalStringSlice(p.ParentalCategories), marshalStringSlice(p.BlockedServices), p.BlockMode, p.AAAAPolicy, marshalStringSlice(p.CustomUpstreams), now, p.ID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return s.setJunctionGroups(ctx, tx, "client_groups", "client_id", p.ID, p.GroupIDs)
+	})
 	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx, `
-		UPDATE client_policies
-		SET name=?, identifier=?, group_id=?, filtering_enabled=?, safe_search=?,
-		    parental_categories_json=?, blocked_services_json=?, block_mode=?, custom_upstreams_json=?, updated_at=?
-		WHERE id=?`,
-		p.Name, p.Identifier, p.GroupID, boolToInt(p.FilteringEnabled), boolToInt(p.SafeSearch),
-		marshalStringSlice(p.ParentalCategories), marshalStringSlice(p.BlockedServices), p.BlockMode, marshalStringSlice(p.CustomUpstreams), now, p.ID,
-	)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	if err := s.setJunctionGroups(ctx, tx, "client_groups", "client_id", p.ID, p.GroupIDs); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
 		return err
 	}
 	p.UpdatedAt = now
@@ -1340,7 +1436,7 @@ func (s *SQLiteStore) UpdateClientPolicy(ctx context.Context, p *ClientPolicy) e
 }
 
 func (s *SQLiteStore) DeleteClientPolicy(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM client_policies WHERE id=?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM client_policies WHERE id=?`, id)
 	if err != nil {
 		return err
 	}
@@ -1389,7 +1485,7 @@ func (s *SQLiteStore) CreateUser(ctx context.Context, u *User) error {
 	if u.Role == "" {
 		u.Role = "admin"
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)`,
+	res, err := s.execWrite(ctx, `INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)`,
 		u.Username, u.PasswordHash, u.Role, now)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -1404,7 +1500,7 @@ func (s *SQLiteStore) CreateUser(ctx context.Context, u *User) error {
 }
 
 func (s *SQLiteStore) DeleteUser(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM users WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -1422,7 +1518,7 @@ func (s *SQLiteStore) CreateAPIToken(ctx context.Context, t *APIToken) error {
 	if t.Role == "" {
 		t.Role = "admin"
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO api_tokens (name, token_hash, prefix, role, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		t.Name, t.TokenHash, t.Prefix, t.Role, t.ExpiresAt, now)
 	if err != nil {
@@ -1487,12 +1583,12 @@ func (s *SQLiteStore) ListAPITokens(ctx context.Context) ([]APIToken, error) {
 }
 
 func (s *SQLiteStore) TouchAPIToken(ctx context.Context, id int64, at time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, at.UTC(), id)
+	_, err := s.execWrite(ctx, `UPDATE api_tokens SET last_used_at = ? WHERE id = ?`, at.UTC(), id)
 	return err
 }
 
 func (s *SQLiteStore) DeleteAPIToken(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM api_tokens WHERE id = ?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM api_tokens WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
@@ -1506,7 +1602,7 @@ func (s *SQLiteStore) DeleteAPIToken(ctx context.Context, id int64) error {
 // --- Cluster Nodes ---
 
 func (s *SQLiteStore) UpsertClusterNode(ctx context.Context, n *ClusterNode) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO cluster_nodes (id, name, role, advertise_url, status, version, zone_count, rule_count, qps, last_seen)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -1546,7 +1642,7 @@ func (s *SQLiteStore) ListClusterNodes(ctx context.Context) ([]ClusterNode, erro
 // --- Time-Series Buckets ---
 
 func (s *SQLiteStore) InsertTimeSeriesBucket(ctx context.Context, b TimeSeriesBucket) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO timeseries_buckets (timestamp, total_queries, blocked, cached, forwarded, authoritative, avg_latency_ms)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(timestamp) DO UPDATE SET
@@ -1581,7 +1677,7 @@ func (s *SQLiteStore) QueryTimeSeries(ctx context.Context, since time.Time) ([]T
 }
 
 func (s *SQLiteStore) UpsertTimeSeriesRollup(ctx context.Context, granularity string, b TimeSeriesBucket) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO timeseries_rollups (granularity, timestamp, total_queries, blocked, cached, forwarded, authoritative, avg_latency_ms)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(granularity, timestamp) DO UPDATE SET
@@ -1626,10 +1722,10 @@ func (s *SQLiteStore) QueryTimeSeriesRollup(ctx context.Context, granularity str
 }
 
 func (s *SQLiteStore) PruneTimeSeries(ctx context.Context, before time.Time) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM timeseries_buckets WHERE timestamp < ?`, before.UTC()); err != nil {
+	if _, err := s.execWrite(ctx, `DELETE FROM timeseries_buckets WHERE timestamp < ?`, before.UTC()); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM timeseries_rollups WHERE timestamp < ?`, before.UTC())
+	_, err := s.execWrite(ctx, `DELETE FROM timeseries_rollups WHERE timestamp < ?`, before.UTC())
 	return err
 }
 
@@ -1645,7 +1741,7 @@ func (s *SQLiteStore) GetSetting(ctx context.Context, key string) (string, error
 }
 
 func (s *SQLiteStore) SetSetting(ctx context.Context, key, value string) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.execWrite(ctx, `
 		INSERT INTO settings (key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
 	return err
@@ -1711,7 +1807,7 @@ func (s *SQLiteStore) CreateTSIGKey(ctx context.Context, k *TSIGKey) error {
 	if k.Algorithm == "" {
 		k.Algorithm = "hmac-sha256."
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := s.execWrite(ctx, `
 		INSERT INTO tsig_keys (name, algorithm, secret, created_at)
 		VALUES (?, ?, ?, ?)`,
 		k.Name, k.Algorithm, k.Secret, now,
@@ -1729,7 +1825,7 @@ func (s *SQLiteStore) CreateTSIGKey(ctx context.Context, k *TSIGKey) error {
 }
 
 func (s *SQLiteStore) DeleteTSIGKey(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM tsig_keys WHERE id = ?`, id)
+	res, err := s.execWrite(ctx, `DELETE FROM tsig_keys WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
