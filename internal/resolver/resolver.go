@@ -426,12 +426,11 @@ func (r *Resolver) ResolveWithOptions(ctx context.Context, req *dns.Msg, opts Re
 		return nil, err
 	}
 	shared := val.(*Result)
-	// Return an independent copy with the caller's exact transaction ID and original QNAME casing.
+	// Return an independent copy with the caller's exact transaction ID and original QNAME casing
+	// across Question, Answer, Authority, and Additional owner names.
 	cp := shared.Msg.Copy()
 	cp.Id = req.Id
-	if len(cp.Question) > 0 {
-		cp.Question[0].Name = origQName
-	}
+	RestoreQNameCase(cp, origQName)
 	return &Result{
 		Msg:      cp,
 		Upstream: shared.Upstream,
@@ -439,17 +438,44 @@ func (r *Resolver) ResolveWithOptions(ctx context.Context, req *dns.Msg, opts Re
 	}, nil
 }
 
+// RestoreQNameCase rewrites Question[0].Name and every Answer, Authority, and Additional
+// RR owner name that equals targetQName case-insensitively to targetQName's exact casing.
+// For CNAME chains, the first link matches targetQName and receives the exact client casing,
+// while subsequent target owner names remain untouched.
+func RestoreQNameCase(msg *dns.Msg, targetQName string) {
+	if msg == nil || targetQName == "" {
+		return
+	}
+	if len(msg.Question) > 0 && strings.EqualFold(msg.Question[0].Name, targetQName) {
+		msg.Question[0].Name = targetQName
+	}
+	for _, rr := range msg.Answer {
+		if rr != nil && strings.EqualFold(rr.Header().Name, targetQName) {
+			rr.Header().Name = targetQName
+		}
+	}
+	for _, rr := range msg.Ns {
+		if rr != nil && strings.EqualFold(rr.Header().Name, targetQName) {
+			rr.Header().Name = targetQName
+		}
+	}
+	for _, rr := range msg.Extra {
+		if rr != nil && rr.Header().Rrtype != dns.TypeOPT && strings.EqualFold(rr.Header().Name, targetQName) {
+			rr.Header().Name = targetQName
+		}
+	}
+}
+
 func (r *Resolver) resolveUncoalesced(ctx context.Context, req *dns.Msg, opts ResolveOptions, wantDO bool) (*Result, error) {
 	cfg := r.cfg.Load()
 	start := time.Now()
 	q := req.Question[0]
+	canonicalLower := strings.ToLower(q.Name)
 
+	// Send canonical lowercase internally; 0x20 randomization is applied per-upstream in
+	// ExchangeWith0x20 so non-echoing upstreams can be remembered independently for 1 hour.
 	outReq := new(dns.Msg)
-	qname := q.Name
-	if cfg.Use0x20 && cfg.Mode == "forward" {
-		qname = randomize0x20(qname)
-	}
-	outReq.SetQuestion(qname, q.Qtype)
+	outReq.SetQuestion(canonicalLower, q.Qtype)
 	outReq.Question[0].Qclass = q.Qclass
 	outReq.RecursionDesired = true
 	outReq.CheckingDisabled = req.CheckingDisabled
@@ -535,10 +561,12 @@ func (r *Resolver) resolveUncoalesced(ctx context.Context, req *dns.Msg, opts Re
 		return nil, err
 	}
 
-	// Verify 0x20 casing in forwarder mode; tolerate strict upstreams that lowercase by accepting if valid DNSSEC or single-retry.
-	if cfg.Use0x20 && len(resp.Question) > 0 && !strings.EqualFold(resp.Question[0].Name, q.Name) {
+	// Verify question name matches case-insensitively and canonicalize owner names to lowercase
+	// so neither singleflight nor caches ever retain randomized 0x20 upstream casing.
+	if len(resp.Question) > 0 && !strings.EqualFold(resp.Question[0].Name, canonicalLower) {
 		return nil, errors.New("upstream question name mismatch")
 	}
+	RestoreQNameCase(resp, canonicalLower)
 
 	// DNSSEC validation
 	if cfg.DNSSECValidate && !req.CheckingDisabled {
@@ -661,8 +689,9 @@ func (r *Resolver) forwardSequential(ctx context.Context, req *dns.Msg, ups []*U
 		qname = req.Question[0].Name
 		qtype = req.Question[0].Qtype
 	}
+	use0x20 := r.cfg.Load().Use0x20
 	for _, u := range ups {
-		resp, _, err := u.Exchange(ctx, req)
+		resp, _, err := u.ExchangeWith0x20(ctx, req, use0x20)
 		if err == nil && resp != nil {
 			if resp.Rcode == dns.RcodeServerFailure {
 				r.throttle.RecordFailure(u.dialAddr, qname, qtype, ThrottleServFail, false, isSole, time.Now())
@@ -696,12 +725,13 @@ func (r *Resolver) forwardParallel(ctx context.Context, req *dns.Msg, ups []*Ups
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	use0x20 := r.cfg.Load().Use0x20
 	ch := make(chan outcome, len(ups))
 	for _, u := range ups {
 		up := u
 		qCopy := req.Copy()
 		go func() {
-			resp, _, err := up.Exchange(raceCtx, qCopy)
+			resp, _, err := up.ExchangeWith0x20(raceCtx, qCopy, use0x20)
 			ch <- outcome{up: up, resp: resp, name: up.name, err: err}
 		}()
 	}

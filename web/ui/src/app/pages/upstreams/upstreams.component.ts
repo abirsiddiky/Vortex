@@ -460,7 +460,22 @@ interface BulkPreviewRow {
           <div class="vtx-row vtx-mb-4">
             <label class="vtx-check"><input type="checkbox" name="dnssec" [(ngModel)]="resolverCfg()!.dnssec_validate" /> Validate DNSSEC</label>
             <label class="vtx-check"><input type="checkbox" name="u0x20" [(ngModel)]="resolverCfg()!.use_0x20" /> Use 0x20 case randomization</label>
-            <label class="vtx-check"><input type="checkbox" name="qmin" [(ngModel)]="resolverCfg()!.qname_minimization" /> Minimize QNAME</label>
+            <label
+              class="vtx-check"
+              [style.opacity]="resolverCfg()!.mode === 'recursive' ? 1 : 0.5"
+              [title]="resolverCfg()!.mode === 'recursive' ? 'Send minimal labels to authoritative servers' : 'Only applies in recursive mode; ignored when forwarding'"
+            >
+              <input
+                type="checkbox"
+                name="qmin"
+                [(ngModel)]="resolverCfg()!.qname_minimization"
+                [disabled]="resolverCfg()!.mode !== 'recursive'"
+              />
+              Minimize QNAME
+              @if (resolverCfg()!.mode !== 'recursive') {
+                <span class="vtx-secondary" style="font-size:var(--text-xs);">(recursive mode only)</span>
+              }
+            </label>
             <label class="vtx-check"><input type="checkbox" name="ecs" [(ngModel)]="resolverCfg()!.ecs_enabled" /> Send EDNS Client Subnet</label>
           </div>
 

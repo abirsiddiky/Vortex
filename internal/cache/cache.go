@@ -207,6 +207,30 @@ func hashKey(qname string, qtype, qclass uint16, do bool, view string) uint64 {
 	return h
 }
 
+func restoreQNameCase(msg *dns.Msg, targetQName string) {
+	if msg == nil || targetQName == "" {
+		return
+	}
+	if len(msg.Question) > 0 && strings.EqualFold(msg.Question[0].Name, targetQName) {
+		msg.Question[0].Name = targetQName
+	}
+	for _, rr := range msg.Answer {
+		if rr != nil && strings.EqualFold(rr.Header().Name, targetQName) {
+			rr.Header().Name = targetQName
+		}
+	}
+	for _, rr := range msg.Ns {
+		if rr != nil && strings.EqualFold(rr.Header().Name, targetQName) {
+			rr.Header().Name = targetQName
+		}
+	}
+	for _, rr := range msg.Extra {
+		if rr != nil && rr.Header().Rrtype != dns.TypeOPT && strings.EqualFold(rr.Header().Name, targetQName) {
+			rr.Header().Name = targetQName
+		}
+	}
+}
+
 func normalizeQName(qname string) string {
 	// Fast path: avoid allocation when already lowercase.
 	needsLower := false
@@ -249,6 +273,7 @@ func (c *Cache) Get(qname string, qtype, qclass uint16, do bool, view string, re
 	if e.failure {
 		cloned := e.msg.Copy()
 		cloned.Id = reqID
+		restoreQNameCase(cloned, qname)
 		edeCode := e.edeCode
 		edeText := e.edeText
 		sh.mu.RUnlock()
@@ -277,6 +302,7 @@ func (c *Cache) Get(qname string, qtype, qclass uint16, do bool, view string, re
 
 	elapsed := uint32(now - e.storedAt)
 	cloned := cloneWithAdjustedTTL(e.msg, reqID, elapsed, uint32(remaining))
+	restoreQNameCase(cloned, qname)
 	neg := e.negative
 	sh.mu.RUnlock()
 
@@ -320,6 +346,7 @@ func (c *Cache) GetStale(qname string, qtype, qclass uint16, do bool, view strin
 		return LookupResult{}
 	}
 	cloned := cloneWithFixedTTL(e.msg, reqID, staleTTL)
+	restoreQNameCase(cloned, qname)
 	neg := e.negative
 	sh.mu.RUnlock()
 
@@ -353,6 +380,7 @@ func (c *Cache) Set(qname string, qtype, qclass uint16, do bool, view string, ms
 	key := cacheKey{qname: norm, qtype: qtype, qclass: qclass, do: do, view: view}
 
 	storedMsg := msg.Copy()
+	restoreQNameCase(storedMsg, norm)
 	storedMsg.Compress = true
 	wire, _ := storedMsg.Pack()
 	sizeBytes := int64(entryFixed + len(norm) + len(view) + len(wire)*2)

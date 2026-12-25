@@ -78,6 +78,7 @@ type Upstream struct {
 
 	healthy     atomic.Bool
 	ewmaMicros  atomic.Int64 // exponentially weighted moving average RTT in microseconds
+	no0x20Until atomic.Int64 // unix seconds until which 0x20 randomization is skipped for this upstream
 	queries     atomic.Uint64
 	won         atomic.Uint64
 	cancelled   atomic.Uint64
@@ -367,6 +368,44 @@ func (u *Upstream) Exchange(ctx context.Context, req *dns.Msg) (*dns.Msg, time.D
 	}
 
 	u.recordSuccess(rtt)
+	return resp, rtt, nil
+}
+
+// ExchangeWith0x20 sends req to this upstream, applying RFC draft-vixie-dnsext-dns0x20
+// case randomization ONLY to the outgoing wire query when use0x20 is true and this upstream
+// is not in a 1-hour non-0x20 cooldown. If the upstream does not echo the randomized case,
+// it records a 1-hour cooldown for this upstream and transparently retries once without 0x20.
+func (u *Upstream) ExchangeWith0x20(ctx context.Context, req *dns.Msg, use0x20 bool) (*dns.Msg, time.Duration, error) {
+	if !use0x20 || req == nil || len(req.Question) == 0 {
+		return u.Exchange(ctx, req)
+	}
+	if time.Now().Unix() < u.no0x20Until.Load() {
+		return u.Exchange(ctx, req)
+	}
+
+	origName := req.Question[0].Name
+	randomized := randomize0x20(origName)
+	q0x20 := req.Copy()
+	q0x20.Question[0].Name = randomized
+
+	resp, rtt, err := u.Exchange(ctx, q0x20)
+	if err != nil || resp == nil {
+		return resp, rtt, err
+	}
+	if len(resp.Question) > 0 {
+		echoed := resp.Question[0].Name
+		if !strings.EqualFold(echoed, randomized) {
+			return nil, rtt, errors.New("upstream question name mismatch")
+		}
+		if echoed != randomized {
+			// Upstream altered/lowercased the 0x20 case instead of echoing it:
+			// remember for 1 hour and retry once cleanly without 0x20 instead of returning SERVFAIL.
+			u.no0x20Until.Store(time.Now().Add(time.Hour).Unix())
+			qPlain := req.Copy()
+			qPlain.Question[0].Name = strings.ToLower(origName)
+			return u.Exchange(ctx, qPlain)
+		}
+	}
 	return resp, rtt, nil
 }
 

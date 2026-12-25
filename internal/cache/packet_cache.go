@@ -550,6 +550,10 @@ func (pc *PacketCache) setByWireName(
 
 	wireCopy := make([]byte, len(respWire))
 	copy(wireCopy, respWire)
+	// Store canonical lowercase QNAME in the cached wire packet; hits overwrite [12:qnameEnd] with reqQName.
+	if int(respQNameEnd) == 12+len(lowerQName) && int(respQNameEnd) <= len(wireCopy) {
+		copy(wireCopy[12:respQNameEnd], lowerQName)
+	}
 
 	key := makePacketKey(lowerQName, qtype, qclass, do, cd, isTCP, view)
 	sh := &pc.shards[key.h1&packetShardMask]
