@@ -233,10 +233,31 @@
         }
       </section>
 
-      <section class="vtx-section" aria-label="Response codes">
+      <section class="vtx-section" aria-label="Response codes and failures">
         <div class="vtx-section__head">
-          <h2 class="vtx-section__title">Response codes</h2>
+          <h2 class="vtx-section__title">Response codes and failures</h2>
         </div>
+
+        @if (d.summary.failures; as f) {
+          <div class="vtx-table-wrap vtx-mb-3">
+            <table class="vtx-table">
+              <tbody>
+                <tr>
+                  <td class="vtx-secondary">SERVFAIL</td>
+                  <td class="vtx-table__num" [class.vtx-blocked-count]="f.servfail > 0">{{ f.servfail | number }}</td>
+                  <td class="vtx-secondary">REFUSED</td>
+                  <td class="vtx-table__num" [class.vtx-blocked-count]="f.refused > 0">{{ f.refused | number }}</td>
+                </tr>
+                <tr>
+                  <td class="vtx-secondary">Upstream timeouts</td>
+                  <td class="vtx-table__num" [class.vtx-blocked-count]="f.upstream_timeout > 0">{{ f.upstream_timeout | number }}</td>
+                  <td class="vtx-secondary">All upstreams failed</td>
+                  <td class="vtx-table__num" [class.vtx-blocked-count]="f.upstream_failed > 0">{{ f.upstream_failed | number }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        }
 
         @if ((d.summary.rcodes?.length || 0) > 0) {
           <div class="vtx-bar-list">

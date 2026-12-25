@@ -35,6 +35,14 @@ export interface SystemInfo {
   go_version: string;
 }
 
+export interface FailureCounters {
+  servfail: number;
+  refused: number;
+  upstream_timeout: number;
+  upstream_failed: number;
+  total: number;
+}
+
 export interface StatsSummary {
   total_queries: number;
   blocked: number;
@@ -42,6 +50,7 @@ export interface StatsSummary {
   forwarded: number;
   authoritative: number;
   errors: number;
+  failures?: FailureCounters;
   blocked_pct: number;
   cache_hit_pct: number;
   avg_latency_ms: number;
@@ -255,6 +264,7 @@ export interface ClientPolicy {
   blocked_services?: string[];
   custom_upstreams?: string[];
   block_mode: string;
+  aaaa_policy?: string;
 }
 
 export interface ClusterNode {

@@ -91,6 +91,14 @@ import { EmptyStateComponent } from '../../shared/empty-state.component';
                 <option value="disable">Disable IPv6 (IPv4 only)</option>
               </select>
             </div>
+            <div class="vtx-field">
+              <label class="vtx-label" for="dns-aaaa">Client AAAA (IPv6) policy</label>
+              <select id="dns-aaaa" class="vtx-select" name="dnsaaaa" [(ngModel)]="c.dns.aaaa_policy">
+                <option value="pass">Pass through normally</option>
+                <option value="filter-when-ipv6-down">Filter AAAA when IPv6 is down</option>
+                <option value="always-filter">Always filter AAAA (return empty NOERROR)</option>
+              </select>
+            </div>
           </div>
           <button class="vtx-btn vtx-btn--primary" type="submit">Apply network settings</button>
         </form>
@@ -170,6 +178,11 @@ export class SettingsComponent implements OnInit {
       if (c && !c['network']) {
         c['network'] = { ipv6: 'auto' };
       }
+      if (c && !c['dns']) {
+        c['dns'] = { aaaa_policy: 'pass' };
+      } else if (c && !c['dns'].aaaa_policy) {
+        c['dns'].aaaa_policy = 'pass';
+      }
       this.cfg.set(c);
     });
     this.loadTokens();
@@ -194,8 +207,11 @@ export class SettingsComponent implements OnInit {
   }
 
   saveNetwork(): void {
-    this.api.updateConfig({ network: this.cfg().network }).subscribe({
-      next: () => this.toast.show('Network IPv6 settings applied'),
+    this.api.updateConfig({
+      network: this.cfg().network,
+      dns: { aaaa_policy: this.cfg().dns?.aaaa_policy || 'pass' },
+    }).subscribe({
+      next: () => this.toast.show('Network and AAAA settings applied'),
       error: (err) => this.toast.error(err?.error?.error || 'Could not update network settings.'),
     });
   }

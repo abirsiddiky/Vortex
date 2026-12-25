@@ -168,6 +168,17 @@ func (d *OutboundDialer) IPv6Mode() IPv6Mode {
 	return IPv6Mode(d.mode.Load())
 }
 
+// IsIPv6Down reports true when IPv6 is explicitly disabled OR within its unreachable cooldown.
+func (d *OutboundDialer) IsIPv6Down() bool {
+	if d == nil {
+		return false
+	}
+	if d.IPv6Mode() == IPv6Disable {
+		return true
+	}
+	return d.ipv6.IsDown(time.Now())
+}
+
 // SetLookupFunc wires a custom host resolver (e.g., BootstrapResolver.LookupIP)
 // so outbound fetches never depend on Vortex itself.
 func (d *OutboundDialer) SetLookupFunc(fn LookupFunc) {

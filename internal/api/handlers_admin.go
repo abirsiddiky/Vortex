@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/vortex-dns/vortex/internal/config"
@@ -21,6 +22,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	var patch struct {
+		DNS       *config.DNSConfig       `json:"dns"`
 		Network   *config.NetworkConfig   `json:"network"`
 		Resolver  *config.ResolverConfig  `json:"resolver"`
 		Authority *config.AuthorityConfig `json:"authority"`
@@ -34,6 +36,23 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
+
+	if patch.DNS != nil && patch.DNS.AAAAPolicy != "" {
+		pol := strings.ToLower(strings.TrimSpace(patch.DNS.AAAAPolicy))
+		switch pol {
+		case "pass", "filter-when-ipv6-down", "always-filter":
+			s.deps.Config.DNS.AAAAPolicy = pol
+			if s.deps.OnAAAAPolicyChange != nil {
+				s.deps.OnAAAAPolicyChange(pol)
+			}
+			if s.deps.Cache != nil {
+				s.deps.Cache.Flush()
+			}
+		default:
+			writeError(w, http.StatusBadRequest, "invalid dns.aaaa_policy (want pass, filter-when-ipv6-down, or always-filter)")
+			return
+		}
+	}
 
 	if patch.Network != nil {
 		mode, err := netutil.ParseIPv6Mode(patch.Network.IPv6)

@@ -76,21 +76,30 @@ import { EmptyStateComponent } from '../../shared/empty-state.component';
               <option value="refused">REFUSED</option>
             </select>
           </div>
-          <div class="vtx-field" style="justify-content:flex-end;">
-            <button class="vtx-btn vtx-btn--primary" type="submit">
-              {{ editingId() ? 'Save policy' : 'Add policy' }}
-            </button>
+          <div class="vtx-field">
+            <label class="vtx-label" for="c-aaaa">AAAA policy</label>
+            <select id="c-aaaa" class="vtx-select" name="caaaa" [(ngModel)]="form.aaaa_policy">
+              <option value="">Use server default</option>
+              <option value="pass">Pass AAAA</option>
+              <option value="filter-when-ipv6-down">Filter when IPv6 down</option>
+              <option value="always-filter">Always filter AAAA</option>
+            </select>
           </div>
         </div>
 
-        <div class="vtx-row vtx-mt-3">
-          <label class="vtx-check"><input type="checkbox" name="cfilt" [(ngModel)]="form.filtering_enabled" /> Filtering enabled</label>
-          <label class="vtx-check"><input type="checkbox" name="csafe" [(ngModel)]="form.safe_search" /> Enforce Safe Search</label>
-          @for (cat of categories; track cat) {
-            <label class="vtx-check">
-              <input type="checkbox" [checked]="hasCat(cat)" (change)="toggleCat(cat)" /> Block {{ cat }}
-            </label>
-          }
+        <div class="vtx-row vtx-mt-3" style="justify-content:space-between;align-items:center;">
+          <div class="vtx-row">
+            <label class="vtx-check"><input type="checkbox" name="cfilt" [(ngModel)]="form.filtering_enabled" /> Filtering enabled</label>
+            <label class="vtx-check"><input type="checkbox" name="csafe" [(ngModel)]="form.safe_search" /> Enforce Safe Search</label>
+            @for (cat of categories; track cat) {
+              <label class="vtx-check">
+                <input type="checkbox" [checked]="hasCat(cat)" (change)="toggleCat(cat)" /> Block {{ cat }}
+              </label>
+            }
+          </div>
+          <button class="vtx-btn vtx-btn--primary" type="submit">
+            {{ editingId() ? 'Save policy' : 'Add policy' }}
+          </button>
         </div>
 
         @if (services().length > 0) {
@@ -283,6 +292,7 @@ export class ClientsComponent implements OnInit {
       parental_categories: [],
       blocked_services: [],
       block_mode: '',
+      aaaa_policy: '',
     };
   }
 }

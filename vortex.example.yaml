@@ -30,6 +30,11 @@ dns:
   listen_tcp: ":5353"
   # Optional public FQDN of this DNS server (enables DoT/DoQ/DoH SNI & Host subdomain ClientID extraction, e.g. laptop-1.dns.example.com)
   server_name: ""
+  # AAAA (IPv6) answer policy for clients on networks without working IPv6:
+  #   pass                 - Answer AAAA queries normally (default)
+  #   filter-when-ipv6-down - Return empty NOERROR for AAAA whenever IPv6 is disabled or unreachable
+  #   always-filter        - Always return empty NOERROR for AAAA (can be overridden per client)
+  aaaa_policy: "pass"
   # Number of SO_REUSEPORT UDP listeners on Linux (0 = runtime.NumCPU())
   udp_listeners: 0
   # Worker pool size for concurrent DNS query processing (0 = runtime.NumCPU() * 4)

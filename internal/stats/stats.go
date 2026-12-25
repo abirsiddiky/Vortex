@@ -74,15 +74,25 @@ type SystemInfo struct {
 	GoVersion     string  `json:"go_version"`
 }
 
+// FailureCounters exposes breakdown counts of failed/errored DNS responses for dashboard visibility.
+type FailureCounters struct {
+	ServFail        uint64 `json:"servfail"`
+	Refused         uint64 `json:"refused"`
+	UpstreamTimeout uint64 `json:"upstream_timeout"`
+	UpstreamFailed  uint64 `json:"upstream_failed"`
+	Total           uint64 `json:"total"`
+}
+
 // Summary is the live dashboard overview payload.
 type Summary struct {
-	TotalQueries  uint64     `json:"total_queries"`
-	Blocked       uint64     `json:"blocked"`
-	Cached        uint64     `json:"cached"`
-	Forwarded     uint64     `json:"forwarded"`
-	Authoritative uint64     `json:"authoritative"`
-	Errors        uint64     `json:"errors"`
-	BlockedPct    float64    `json:"blocked_pct"`
+	TotalQueries  uint64          `json:"total_queries"`
+	Blocked       uint64          `json:"blocked"`
+	Cached        uint64          `json:"cached"`
+	Forwarded     uint64          `json:"forwarded"`
+	Authoritative uint64          `json:"authoritative"`
+	Errors        uint64          `json:"errors"`
+	Failures      FailureCounters `json:"failures"`
+	BlockedPct    float64         `json:"blocked_pct"`
 	CacheHitPct   float64    `json:"cache_hit_pct"`
 	AvgLatencyMs  float64    `json:"avg_latency_ms"`
 	CurrentQPS    float64    `json:"current_qps"`
@@ -137,8 +147,12 @@ type Collector struct {
 	cached        atomic.Uint64
 	forwarded     atomic.Uint64
 	authoritative atomic.Uint64
-	errors        atomic.Uint64
-	latencyMicros atomic.Uint64
+	errors          atomic.Uint64
+	failServFail    atomic.Uint64
+	failRefused     atomic.Uint64
+	failUpTimeout   atomic.Uint64
+	failUpFailed    atomic.Uint64
+	latencyMicros   atomic.Uint64
 	droppedEvents atomic.Uint64
 
 	// Interval snapshot deltas for periodic time-series persistence
@@ -343,6 +357,23 @@ func (c *Collector) Record(ev QueryEvent) {
 		c.authoritative.Add(1)
 	case StatusError:
 		c.errors.Add(1)
+	}
+
+	// Track detailed failure categories lock-free for dashboard visibility.
+	switch ev.Rcode {
+	case "SERVFAIL":
+		c.failServFail.Add(1)
+	case "REFUSED":
+		c.failRefused.Add(1)
+	}
+	if ev.Reason != "" {
+		lr := strings.ToLower(ev.Reason)
+		if strings.Contains(lr, "timeout") || strings.Contains(lr, "deadline exceeded") {
+			c.failUpTimeout.Add(1)
+		}
+		if strings.Contains(lr, "all upstreams failed") || strings.Contains(lr, "all parallel upstreams failed") || strings.Contains(lr, "upstream_error") {
+			c.failUpFailed.Add(1)
+		}
 	}
 
 	// Update 1-second QPS ring bucket lock-free.
@@ -623,6 +654,13 @@ func (c *Collector) Summary() Summary {
 		Forwarded:     forwarded,
 		Authoritative: auth,
 		Errors:        errs,
+		Failures: FailureCounters{
+			ServFail:        c.failServFail.Load(),
+			Refused:         c.failRefused.Load(),
+			UpstreamTimeout: c.failUpTimeout.Load(),
+			UpstreamFailed:  c.failUpFailed.Load(),
+			Total:           c.failServFail.Load() + c.failRefused.Load(),
+		},
 		BlockedPct:    blockedPct,
 		CacheHitPct:   cachePct,
 		AvgLatencyMs:  avgLat,

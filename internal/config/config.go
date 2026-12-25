@@ -95,6 +95,7 @@ type DNSConfig struct {
 	ListenUDP    string    `yaml:"listen_udp" json:"listen_udp"`
 	ListenTCP    string    `yaml:"listen_tcp" json:"listen_tcp"`
 	ServerName   string    `yaml:"server_name" json:"server_name"` // Optional FQDN for DoT/DoH/DoQ SNI/Host ClientID subdomain extraction
+	AAAAPolicy   string    `yaml:"aaaa_policy" json:"aaaa_policy"` // "pass" (default), "filter-when-ipv6-down", or "always-filter"
 	UDPListeners int       `yaml:"udp_listeners" json:"udp_listeners"`
 	Workers      int       `yaml:"workers" json:"workers"`
 	MaxInflight  int       `yaml:"max_inflight" json:"max_inflight"`
@@ -309,6 +310,7 @@ func Default() *Config {
 		DNS: DNSConfig{
 			ListenUDP:    ":5353",
 			ListenTCP:    ":5353",
+			AAAAPolicy:   "pass",
 			UDPListeners: 0,
 			Workers:      0,
 			MaxInflight:  65536,
@@ -537,6 +539,14 @@ func (c *Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("invalid network.ipv6 %q (want auto, prefer-ipv4, or disable)", c.Network.IPv6)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.DNS.AAAAPolicy)) {
+	case "", "pass":
+		c.DNS.AAAAPolicy = "pass"
+	case "filter-when-ipv6-down", "always-filter":
+		c.DNS.AAAAPolicy = strings.ToLower(strings.TrimSpace(c.DNS.AAAAPolicy))
+	default:
+		return fmt.Errorf("invalid dns.aaaa_policy %q (want pass, filter-when-ipv6-down, or always-filter)", c.DNS.AAAAPolicy)
 	}
 	if c.DNS.ListenUDP == "" && c.DNS.ListenTCP == "" && !c.DNS.DoT.Enabled && !c.DNS.DoH.Enabled && !c.DNS.DoQ.Enabled {
 		return errors.New("at least one DNS listener must be configured")

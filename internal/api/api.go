@@ -33,10 +33,11 @@ type Dependencies struct {
 	Resolver   *resolver.Resolver
 	Guard      *security.Guard
 	Stats      *stats.Collector
-	Cluster    *cluster.Manager
-	DoHHandler http.Handler
-	Version    string
-	Logger     *slog.Logger
+	Cluster            *cluster.Manager
+	DoHHandler         http.Handler
+	OnAAAAPolicyChange func(policy string)
+	Version            string
+	Logger             *slog.Logger
 }
 
 // Server serves REST API v1, WebSocket/SSE live feeds, Prometheus /metrics, and the embedded Angular UI.

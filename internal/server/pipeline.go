@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/vortex-dns/vortex/internal/authority"
 	"github.com/vortex-dns/vortex/internal/cache"
 	"github.com/vortex-dns/vortex/internal/filter"
+	"github.com/vortex-dns/vortex/internal/netutil"
 	"github.com/vortex-dns/vortex/internal/resolver"
 	"github.com/vortex-dns/vortex/internal/security"
 	"github.com/vortex-dns/vortex/internal/stats"
@@ -45,6 +48,15 @@ type Pipeline struct {
 	inflightSem       chan struct{}
 	overloadShedCount atomic.Uint64
 	ipStrCache        sync.Map // caches clientIP -> string to avoid per-query IP formatting allocs
+
+	logger     *slog.Logger
+	outbound   *netutil.OutboundDialer
+	aaaaPolicy atomic.Value // string: "pass", "filter-when-ipv6-down", "always-filter"
+
+	// Rate-limited INFO logging for failed queries (max 10 lines/sec).
+	failLogSec     atomic.Int64
+	failLogCount   atomic.Uint32
+	failLogDropped atomic.Uint64
 }
 
 // NewPipeline constructs a DNS query pipeline with bounded concurrency.
@@ -61,7 +73,7 @@ func NewPipeline(
 	if maxInflight <= 0 {
 		maxInflight = 65536
 	}
-	return &Pipeline{
+	p := &Pipeline{
 		Guard:        guard,
 		Filter:       flt,
 		Authority:    auth,
@@ -70,7 +82,101 @@ func NewPipeline(
 		Stats:        st,
 		cacheEnabled: cacheEnabled,
 		inflightSem:  make(chan struct{}, maxInflight),
+		logger:       slog.Default(),
 	}
+	p.aaaaPolicy.Store("pass")
+	return p
+}
+
+// SetLogger configures the structured logger used for rate-limited failed-query visibility.
+func (p *Pipeline) SetLogger(l *slog.Logger) {
+	if l != nil {
+		p.logger = l
+	}
+}
+
+// SetOutboundDialer wires the shared OutboundDialer so "filter-when-ipv6-down" can inspect IPv6 reachability.
+func (p *Pipeline) SetOutboundDialer(d *netutil.OutboundDialer) {
+	p.outbound = d
+}
+
+// SetAAAAPolicy updates the global AAAA filtering policy live ("pass", "filter-when-ipv6-down", "always-filter").
+func (p *Pipeline) SetAAAAPolicy(policy string) {
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "filter-when-ipv6-down", "always-filter":
+		p.aaaaPolicy.Store(strings.ToLower(strings.TrimSpace(policy)))
+	default:
+		p.aaaaPolicy.Store("pass")
+	}
+}
+
+// AAAAPolicy returns the active global AAAA filtering policy.
+func (p *Pipeline) AAAAPolicy() string {
+	if v, ok := p.aaaaPolicy.Load().(string); ok && v != "" {
+		return v
+	}
+	return "pass"
+}
+
+func (p *Pipeline) shouldFilterAAAA(clientIP netip.Addr, clientID string) bool {
+	eff := p.AAAAPolicy()
+	if p.Filter != nil {
+		if ov := p.Filter.ClientAAAAPolicy(clientIP, clientID); ov != "" {
+			eff = ov
+		}
+	}
+	switch eff {
+	case "always-filter":
+		return true
+	case "filter-when-ipv6-down":
+		if p.outbound != nil {
+			return p.outbound.IsIPv6Down()
+		}
+		if p.Resolver != nil && p.Resolver.OutboundDialer() != nil {
+			return p.Resolver.OutboundDialer().IsIPv6Down()
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+const maxFailedQueryLogsPerSec = 10
+
+func (p *Pipeline) logFailedQuery(qname, qtype, client, rcode, reason string) {
+	if p.logger == nil {
+		return
+	}
+	isFailure := rcode == "SERVFAIL" || rcode == "REFUSED"
+	if !isFailure && reason != "" {
+		lr := strings.ToLower(reason)
+		isFailure = strings.Contains(lr, "timeout") || strings.Contains(lr, "deadline exceeded") || strings.Contains(lr, "all upstreams failed") || strings.Contains(lr, "all parallel upstreams failed")
+	}
+	if !isFailure {
+		return
+	}
+	nowSec := time.Now().Unix()
+	prevSec := p.failLogSec.Load()
+	if prevSec != nowSec {
+		if p.failLogSec.CompareAndSwap(prevSec, nowSec) {
+			dropped := p.failLogDropped.Swap(0)
+			p.failLogCount.Store(0)
+			if dropped > 0 {
+				p.logger.Info("failed query logs rate-limited", "suppressed", dropped)
+			}
+		}
+	}
+	if p.failLogCount.Add(1) > maxFailedQueryLogsPerSec {
+		p.failLogDropped.Add(1)
+		return
+	}
+	p.logger.Info("dns query failed",
+		"qname", qname,
+		"qtype", qtype,
+		"client", client,
+		"rcode", rcode,
+		"reason", reason,
+	)
 }
 
 // Process executes the full query pipeline and returns the DNS response (or nil if silently dropped by RRL).
@@ -276,6 +382,9 @@ func effectiveCacheView(authView, customKey string) string {
 // passPreCacheStages runs ACL, rate limit, UDP ANY guard, and Filter.Check without allocating.
 // Returns true only when the query is allowed to proceed to Stage 4/5 (authoritative/cache).
 func (p *Pipeline) passPreCacheStages(lowerName []byte, qtype uint16, clientIP netip.Addr, clientID, proto string) bool {
+	if qtype == dns.TypeAAAA && p.shouldFilterAAAA(clientIP, clientID) {
+		return false
+	}
 	if p.Guard != nil {
 		if !p.Guard.CheckACL(clientIP) || !p.Guard.AllowQuery(clientIP) || p.Guard.ShouldRefuseAnyUDP(proto, qtype) {
 			return false
@@ -290,6 +399,9 @@ func (p *Pipeline) passPreCacheStages(lowerName []byte, qtype uint16, clientIP n
 }
 
 func (p *Pipeline) passPreCacheStagesStr(qname string, qtype uint16, clientIP netip.Addr, clientID, proto string) bool {
+	if qtype == dns.TypeAAAA && p.shouldFilterAAAA(clientIP, clientID) {
+		return false
+	}
 	if p.Guard != nil {
 		if !p.Guard.CheckACL(clientIP) || !p.Guard.AllowQuery(clientIP) || p.Guard.ShouldRefuseAnyUDP(proto, qtype) {
 			return false
@@ -426,12 +538,13 @@ func (p *Pipeline) processWithOrigin(ctx context.Context, req *dns.Msg, clientIP
 	clientStr := p.clientIPString(clientIP)
 
 	recordWithRule := func(status stats.QueryStatus, rcode int, upstream, reason, ruleSource string, ruleID int64) {
-		if p.Stats == nil {
-			return
-		}
 		rcodeStr := dns.RcodeToString[rcode]
 		if rcodeStr == "" {
 			rcodeStr = "UNKNOWN"
+		}
+		p.logFailedQuery(q.Name, qtypeStr, clientStr, rcodeStr, reason)
+		if p.Stats == nil {
+			return
 		}
 		p.Stats.Record(stats.QueryEvent{
 			Timestamp:  start.UTC(),
@@ -486,8 +599,12 @@ func (p *Pipeline) processWithOrigin(ctx context.Context, req *dns.Msg, clientIP
 	customUps, customKey := p.clientCustomUpstreams(clientIP, clientID)
 
 	// Stage 3: Domain Filter (DNS rewrites / $important / allowlist / parental / blocklist / Adblock modifiers)
+	filterLoading := false
 	if p.Filter != nil {
 		dec := p.Filter.CheckQuery(q.Name, q.Qtype, clientIP, clientID)
+		if dec.Reason == "filter-loading" {
+			filterLoading = true
+		}
 		if dec.Action == filter.ActionBlock {
 			m := p.Filter.BuildBlockResponse(req, dec)
 			resolver.AttachEDE(req, m, dns.ExtendedErrorCodeFiltered, dec.Reason)
@@ -535,6 +652,16 @@ func (p *Pipeline) processWithOrigin(ctx context.Context, req *dns.Msg, clientIP
 		}
 	}
 
+	// Stage 3b: AAAA policy filtering (pass | filter-when-ipv6-down | always-filter, with per-client override)
+	if q.Qtype == dns.TypeAAAA && p.shouldFilterAAAA(clientIP, clientID) {
+		m := new(dns.Msg)
+		m.SetReply(req)
+		m.RecursionAvailable = true
+		m.Rcode = dns.RcodeSuccess
+		record(stats.StatusAllowed, dns.RcodeSuccess, "", "aaaa_filtered")
+		return p.applyRRL(m, clientIP, q.Name, proto), 0, false
+	}
+
 	// Stage 4: Authoritative Zones (split-horizon view aware)
 	authView := ""
 	if p.Authority != nil {
@@ -566,8 +693,12 @@ func (p *Pipeline) processWithOrigin(ctx context.Context, req *dns.Msg, clientIP
 			if hit.Prefetch && p.Resolver != nil && !p.isOverloaded() {
 				go p.prefetch(req.Copy(), clientIP, clientID, customUps, customKey, wantDO, cacheView)
 			}
-			record(stats.StatusCached, hit.Msg.Rcode, "cache", "")
-			return p.applyRRL(hit.Msg, clientIP, q.Name, proto), cache.PacketOriginCached, true
+			hitReason := ""
+			if filterLoading {
+				hitReason = "filter-loading"
+			}
+			record(stats.StatusCached, hit.Msg.Rcode, "cache", hitReason)
+			return p.applyRRL(hit.Msg, clientIP, q.Name, proto), cache.PacketOriginCached, !filterLoading
 		}
 	}
 
@@ -677,13 +808,18 @@ func (p *Pipeline) processWithOrigin(ctx context.Context, req *dns.Msg, clientIP
 		return m, 0, false
 	}
 
-	// Store in sharded RRset cache
-	if p.cacheEnabled && p.Cache != nil {
+	// Store in sharded RRset cache (skip caching while filter is in fail-open startup mode
+	// so blocked domains are blocked immediately once the compiled filter swaps in).
+	if !filterLoading && p.cacheEnabled && p.Cache != nil {
 		p.Cache.Set(q.Name, q.Qtype, q.Qclass, wantDO, cacheView, upResp)
 	}
 
-	record(stats.StatusForwarded, upResp.Rcode, res.Upstream, "")
-	return p.applyRRL(upResp, clientIP, q.Name, proto), cache.PacketOriginCached, true
+	fwdReason := ""
+	if filterLoading {
+		fwdReason = "filter-loading"
+	}
+	record(stats.StatusForwarded, upResp.Rcode, res.Upstream, fwdReason)
+	return p.applyRRL(upResp, clientIP, q.Name, proto), cache.PacketOriginCached, !filterLoading
 }
 
 func (p *Pipeline) applyRRL(resp *dns.Msg, clientIP netip.Addr, qname, proto string) *dns.Msg {

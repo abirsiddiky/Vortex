@@ -1,12 +1,14 @@
 package filter
 
 import (
+	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +26,7 @@ import (
 	"github.com/vortex-dns/vortex/internal/config"
 	"github.com/vortex-dns/vortex/internal/netutil"
 	"github.com/vortex-dns/vortex/internal/store"
+	"github.com/vortex-dns/vortex/internal/sysmem"
 )
 
 // Action represents a filter decision.
@@ -203,6 +207,8 @@ type customOverlay struct {
 	hasBadfilter    bool
 	rewritesExact   map[string]compiledRewrite
 	rewritesWild    map[string]compiledRewrite
+	rewriteExactSet *DomainSet
+	rewriteWildSet  *DomainSet
 	hasRewrites     bool
 	totalBlockRules int
 }
@@ -214,8 +220,9 @@ type Engine struct {
 	snap      atomic.Pointer[snapshot]
 	globalSvc atomic.Pointer[servicesOverlay]
 	customOv  atomic.Pointer[customOverlay]
-	svcMu     sync.Mutex // serializes only tiny SQLite service-toggle mutations, never touches snap
-	customMu  sync.Mutex // serializes only tiny custom-rule/rewrite overlay swaps, never touches snap
+	loading   atomic.Bool // true during initial startup until first Reload swaps the compiled filter in
+	svcMu     sync.Mutex  // serializes only tiny SQLite service-toggle mutations, never touches snap
+	customMu  sync.Mutex  // serializes only tiny custom-rule/rewrite overlay swaps, never touches snap
 	store     store.ConfigStore
 	logger    *slog.Logger
 	cfg       atomic.Pointer[config.FilterConfig]
@@ -261,7 +268,20 @@ func New(cfg config.FilterConfig, st store.ConfigStore, logger *slog.Logger) *En
 	e.snap.Store(e.buildEmptySnapshot(cfg))
 	e.globalSvc.Store(&servicesOverlay{})
 	e.customOv.Store(&customOverlay{})
+	if st != nil && cfg.Enabled {
+		e.loading.Store(true)
+	}
 	return e
+}
+
+// IsLoading reports whether the initial filter index is still being compiled in the background.
+func (e *Engine) IsLoading() bool {
+	return e.loading.Load()
+}
+
+// SetLoading explicitly toggles fail-open startup mode.
+func (e *Engine) SetLoading(v bool) {
+	e.loading.Store(v)
 }
 
 // CancelBlocklistOp cancels any in-flight download or compile for blocklist id without blocking.
@@ -391,28 +411,69 @@ func (e *Engine) downloadSettings() (DialContextFunc, *netutil.OutboundDialer, s
 	return fn, ob, cd, ver, rb
 }
 
-func (e *Engine) saveListCache(id int64, content string) {
+func (e *Engine) saveListCache(id int64, content string) error {
 	_, _, dir, _, _ := e.downloadSettings()
 	if dir == "" || id <= 0 || content == "" {
-		return
+		return nil
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return
+		return err
 	}
 	dst := filepath.Join(dir, fmt.Sprintf("list-%d.txt", id))
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o640); err != nil {
-		return
+	f, err := os.CreateTemp(dir, fmt.Sprintf("list-%d-*.tmp", id))
+	if err != nil {
+		return err
 	}
-	_ = os.Rename(tmp, dst)
+	tmp := f.Name()
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0o640); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
-func (e *Engine) loadListCache(id int64) string {
+func (e *Engine) listCachePath(id int64) string {
 	_, _, dir, _, _ := e.downloadSettings()
 	if dir == "" || id <= 0 {
 		return ""
 	}
-	b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("list-%d.txt", id)))
+	return filepath.Join(dir, fmt.Sprintf("list-%d.txt", id))
+}
+
+func (e *Engine) hasListCache(id int64) bool {
+	p := e.listCachePath(id)
+	if p == "" {
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && info.Size() > 0
+}
+
+func (e *Engine) loadListCache(id int64) string {
+	p := e.listCachePath(id)
+	if p == "" {
+		return ""
+	}
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return ""
 	}
@@ -503,10 +564,12 @@ func (e *Engine) UpdateConfig(ctx context.Context, cfg config.FilterConfig) erro
 // Reload compiles all enabled blocklists, custom rules, and client policies from storage
 // and swaps the active snapshot atomically with zero query drops.
 func (e *Engine) Reload(ctx context.Context) error {
+	start := time.Now()
 	cfg := *e.cfg.Load()
 	s := e.buildEmptySnapshot(cfg)
 	if e.store == nil {
 		e.snap.Store(s)
+		e.loading.Store(false)
 		return nil
 	}
 
@@ -542,26 +605,24 @@ func (e *Engine) Reload(ctx context.Context) error {
 		enabledGroups[fg.ID] = fg.Enabled
 	}
 
-	// Pre-parse all enabled lists once so $badfilter directives can suppress matching rules across all lists.
-	// If SQLite content is empty (e.g. cold boot after disk-only cache), hydrate from the on-disk cache.
-	parsedLists := make([]ParsedList, len(lists))
+	// Pass 1 (low-memory streaming): collect only $badfilter directives across enabled lists
+	// and custom rules without retaining parsed domain slices for every list in memory at once.
 	badfilters := make(map[string]struct{})
 	for i := range lists {
 		if !lists[i].Enabled {
 			continue
 		}
-		if lists[i].Content == "" {
-			if cached := e.loadListCache(lists[i].ID); cached != "" {
-				lists[i].Content = cached
+		if cachePath := e.listCachePath(lists[i].ID); cachePath != "" {
+			if f, ferr := os.Open(cachePath); ferr == nil {
+				scanBadfilterLines(f, lists[i].Format, badfilters)
+				_ = f.Close()
+				continue
 			}
 		}
-		if lists[i].Content == "" {
-			continue
-		}
-		p := ParseList(strings.NewReader(lists[i].Content), lists[i].Format)
-		parsedLists[i] = p
-		for _, bf := range p.BadfilterKeys {
-			badfilters[bf] = struct{}{}
+		if lists[i].Content != "" {
+			scanBadfilterLines(strings.NewReader(lists[i].Content), lists[i].Format, badfilters)
+			// Migrate legacy SQLite payload to disk cache atomically so subsequent boots stream from disk.
+			_ = e.saveListCache(lists[i].ID, lists[i].Content)
 		}
 	}
 	// Also scan custom rules for Adblock $badfilter overrides.
@@ -624,15 +685,32 @@ func (e *Engine) Reload(ctx context.Context) error {
 		return ok
 	}
 
-	for i, l := range lists {
-		if !l.Enabled || l.Content == "" {
+	// Pass 2 (low-memory streaming): parse ONE list at a time from disk and immediately release
+	// its temporary ParsedList slices before opening the next list, cutting peak RAM sharply.
+	for _, l := range lists {
+		if !l.Enabled {
+			continue
+		}
+		var parsed ParsedList
+		var parsedOK bool
+		if cachePath := e.listCachePath(l.ID); cachePath != "" {
+			if f, ferr := os.Open(cachePath); ferr == nil {
+				parsed = ParseList(f, l.Format)
+				_ = f.Close()
+				parsedOK = true
+			}
+		}
+		if !parsedOK && l.Content != "" {
+			parsed = ParseList(strings.NewReader(l.Content), l.Format)
+			parsedOK = true
+		}
+		if !parsedOK {
 			continue
 		}
 		gids := l.GroupIDs
 		if len(gids) == 0 {
 			gids = []int64{0}
 		}
-		parsed := parsedLists[i]
 		meta := PackProvenance(SourceBlocklist, l.ID)
 		isAllowList := strings.EqualFold(l.ListType, "allow")
 
@@ -791,7 +869,42 @@ func (e *Engine) Reload(ctx context.Context) error {
 	}
 	s.totalRules = total
 	e.snap.Store(s)
+	e.loading.Store(false)
+
+	// Reclaim temporary build slices promptly on < 2 GiB RAM devices so peak RSS stays bounded.
+	if total > 100000 && sysmem.IsLowMemoryDevice() {
+		runtime.GC()
+	}
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	e.logger.Info("filter index loaded",
+		"rules", total+customOv.totalBlockRules+svcDomainTotal,
+		"duration_ms", time.Since(start).Milliseconds(),
+		"alloc_mb", float64(ms.Alloc)/(1024*1024),
+		"sys_mb", float64(ms.Sys)/(1024*1024),
+	)
 	return nil
+}
+
+// scanBadfilterLines performs a streaming low-allocation scan extracting only $badfilter
+// directives so Reload() does not need to buffer every list's parsed domain slices in RAM.
+func scanBadfilterLines(r io.Reader, format string, dst map[string]struct{}) {
+	if strings.EqualFold(format, "hosts") || strings.EqualFold(format, "domains") {
+		return
+	}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 512*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.Contains(line, "badfilter") {
+			continue
+		}
+		p := ParseList(strings.NewReader(line), format)
+		for _, bf := range p.BadfilterKeys {
+			dst[bf] = struct{}{}
+		}
+	}
 }
 
 // ReloadCustomOverlay recompiles ONLY custom filter rules and lightweight DNS rewrites
@@ -871,6 +984,8 @@ func (e *Engine) buildCustomOverlay(
 	if len(rewrites) > 0 {
 		ov.rewritesExact = make(map[string]compiledRewrite, len(rewrites))
 		ov.rewritesWild = make(map[string]compiledRewrite)
+		ov.rewriteExactSet = NewDomainSet(len(rewrites))
+		ov.rewriteWildSet = NewDomainSet(len(rewrites))
 		for _, rw := range rewrites {
 			if !rw.Enabled {
 				continue
@@ -884,10 +999,12 @@ func (e *Engine) buildCustomOverlay(
 				base := strings.TrimPrefix(dom, "*.")
 				if base != "" {
 					ov.rewritesWild[base] = compiledRewrite{id: rw.ID, domain: base, answer: ans}
+					ov.rewriteWildSet.Add(base)
 					ov.hasRewrites = true
 				}
 			} else {
 				ov.rewritesExact[dom] = compiledRewrite{id: rw.ID, domain: dom, answer: ans}
+				ov.rewriteExactSet.Add(dom)
 				ov.hasRewrites = true
 			}
 		}
@@ -1017,6 +1134,7 @@ func (e *Engine) LoadInMemory(blockDomains, allowDomains []string, blockRegex, a
 	s.groups = map[int64]*groupRules{0: gr}
 	s.totalRules = gr.blockSuffix.Len() + len(gr.blockRegex)
 	e.snap.Store(s)
+	e.loading.Store(false)
 }
 
 func (e *Engine) applyCustomRule(
@@ -1219,8 +1337,10 @@ func (e *Engine) refreshBlocklistInternal(ctx context.Context, id int64, reloadA
 		return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "cancelled", RuleCount: latest.RuleCount}, nil
 	}
 
+	hasExistingPayload := e.hasListCache(latest.ID) || latest.Content != ""
+
 	// HTTP 304 Not Modified or identical SHA-256: skip re-parse and snapshot rebuild.
-	if res.NotModified || (res.SHA256 != "" && latest.SHA256 == res.SHA256 && latest.Content != "") {
+	if res.NotModified || (res.SHA256 != "" && latest.SHA256 == res.SHA256 && hasExistingPayload) {
 		latest.ETag = firstNonEmpty(res.ETag, latest.ETag)
 		latest.LastModified = firstNonEmpty(res.LastModified, latest.LastModified)
 		latest.LastUpdated = &now
@@ -1244,7 +1364,7 @@ func (e *Engine) refreshBlocklistInternal(ctx context.Context, id int64, reloadA
 		len(parsed.ImportantBlockDomains) + len(parsed.ImportantAllowDomains) +
 		len(parsed.ModRules)
 	// Reject zero-rule replacement when we already have a valid cached list (corrupt upstream guard).
-	if ruleCount == 0 && latest.Content != "" {
+	if ruleCount == 0 && hasExistingPayload {
 		latest.ConsecFailures++
 		nextRetry := now.Add(retryBackoff(latest.ConsecFailures))
 		latest.State = "failed"
@@ -1264,10 +1384,18 @@ func (e *Engine) refreshBlocklistInternal(ctx context.Context, id int64, reloadA
 		}, retErr
 	}
 
-	// Save last-known-good payload to disk cache atomically.
-	e.saveListCache(latest.ID, res.Content)
-
-	latest.Content = res.Content
+	// Save last-known-good payload to disk cache atomically (write-to-temp + fsync + rename).
+	// When disk cache is configured, keep SQLite metadata-only (Content="") so concurrent
+	// list updates never bloat vortex.db / vortex.db-wal with multi-MB text blobs!
+	_, _, cacheDir, _, _ := e.downloadSettings()
+	if cacheDir != "" {
+		if serr := e.saveListCache(latest.ID, res.Content); serr != nil {
+			return ListRefreshResult{ID: latest.ID, Name: latest.Name, Status: "failed", Error: serr.Error()}, serr
+		}
+		latest.Content = ""
+	} else {
+		latest.Content = res.Content
+	}
 	latest.RuleCount = ruleCount
 	latest.ETag = res.ETag
 	latest.LastModified = res.LastModified
@@ -1322,7 +1450,12 @@ func (e *Engine) RefreshAllBlocklists(ctx context.Context) RefreshSummary {
 	}
 
 	results := make([]ListRefreshResult, len(targets))
-	sem := make(chan struct{}, maxRefreshWorkers)
+	workers := maxRefreshWorkers
+	if sysmem.IsLowMemoryDevice() {
+		// Cap concurrent list downloads/parses to 1 on < 2 GiB devices to avoid memory spikes.
+		workers = 1
+	}
+	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	var anyUpdated atomic.Bool
 
@@ -1493,6 +1626,19 @@ func (e *Engine) ClientUpstreams(clientIP netip.Addr, clientID string) ([]string
 	return cc.policy.CustomUpstreams, cc.customKey
 }
 
+// ClientAAAAPolicy returns any per-client AAAA filtering override ("", "pass",
+// "filter-when-ipv6-down", or "always-filter") with zero allocations on the hot path.
+func (e *Engine) ClientAAAAPolicy(clientIP netip.Addr, clientID string) string {
+	s := e.snap.Load()
+	if s == nil {
+		return ""
+	}
+	if cc := s.matchClient(clientIP, clientID); cc != nil {
+		return cc.policy.AAAAPolicy
+	}
+	return ""
+}
+
 // Check evaluates a domain query for a client IP in the hot path (lock-free).
 func (e *Engine) Check(domain string, clientIP netip.Addr) Decision {
 	return e.CheckQuery(domain, 0, clientIP, "")
@@ -1507,6 +1653,9 @@ func (e *Engine) CheckForClient(domain string, clientIP netip.Addr, clientID str
 // lightweight DNS rewrites, $important rules, allowlists, parental categories, blocklists,
 // and Adblock modifier rules ($dnstype, $client, $dnsrewrite).
 func (e *Engine) CheckQuery(domain string, qtype uint16, clientIP netip.Addr, clientID string) Decision {
+	if e.loading.Load() {
+		return Decision{Action: ActionAllow, Reason: "filter-loading"}
+	}
 	s := e.snap.Load()
 	if s == nil || !s.enabled {
 		return Decision{Action: ActionAllow}
@@ -1845,17 +1994,23 @@ func (e *Engine) IsAllowedBytes(domain []byte, clientIP netip.Addr) bool {
 
 // IsAllowedBytesForClient performs a zero-allocation fast-path check for (clientIP, clientID).
 func (e *Engine) IsAllowedBytesForClient(domain []byte, clientIP netip.Addr, clientID string) bool {
+	if e.loading.Load() {
+		return false
+	}
 	s := e.snap.Load()
 	if s == nil || !s.enabled {
 		return true
 	}
+	co := e.customOv.Load()
 
 	var policy *store.ClientPolicy
 	var activeGroups []*groupRules
+	var activeGroupIDs []int64
 	var clientServices map[string]*DomainSet
 	if cc := s.matchClient(clientIP, clientID); cc != nil {
 		policy = &cc.policy
 		activeGroups = cc.groups
+		activeGroupIDs = cc.groupIDs
 		clientServices = cc.blockedServices
 	}
 	if policy != nil && !policy.FilteringEnabled {
@@ -1874,7 +2029,11 @@ func (e *Engine) IsAllowedBytesForClient(domain []byte, clientIP netip.Addr, cli
 	}
 
 	// 2. Lightweight DNS rewrites (fall back to full CheckQuery only if domain matches a rewrite).
-	if s.hasRewrites {
+	if co != nil && co.hasRewrites {
+		if co.rewriteExactSet.MatchExactBytes(domain) || co.rewriteWildSet.MatchSuffixBytes(domain) {
+			return false
+		}
+	} else if s.hasRewrites {
 		if s.rewriteExactSet.MatchExactBytes(domain) || s.rewriteWildSet.MatchSuffixBytes(domain) {
 			return false
 		}
@@ -1882,25 +2041,37 @@ func (e *Engine) IsAllowedBytesForClient(domain []byte, clientIP netip.Addr, cli
 
 	// Fast path: unassigned client uses Default group 0 directly (0 allocs).
 	if policy == nil {
-		gr := s.defaultGroup
-		if gr != nil && gr.hasAdvanced {
-			if groupNeedsFullEvalBytes(gr, domain) {
-				return false
-			}
+		var cgr *groupRules
+		if co != nil && co.hasRules {
+			cgr = co.defaultGroup
 		}
-		if gr != nil && groupAllowsBytes(gr, domain) {
+		gr := s.defaultGroup
+		if cgr != nil && cgr.hasAdvanced && groupNeedsFullEvalBytes(cgr, domain) {
+			return false
+		}
+		if gr != nil && gr.hasAdvanced && groupNeedsFullEvalBytes(gr, domain) {
+			return false
+		}
+		if (cgr != nil && groupAllowsBytes(cgr, domain)) || (gr != nil && groupAllowsBytes(gr, domain)) {
 			return true
 		}
 		if parentalBlocksBytes(s, nil, domain) || servicesBlockBytes(e.globalServiceSets(), nil, domain) {
 			return false
 		}
-		if gr != nil && groupBlocksBytes(gr, domain) {
+		if (cgr != nil && groupBlocksBytes(cgr, domain)) || (gr != nil && groupBlocksBytes(gr, domain)) {
 			return false
 		}
 		return true
 	}
 
 	// If any active group has $important or modifier rules matching domain, defer to full CheckQuery.
+	if co != nil && co.hasModRules {
+		for _, gid := range activeGroupIDs {
+			if cgr := co.groups[gid]; cgr != nil && cgr.hasAdvanced && groupNeedsFullEvalBytes(cgr, domain) {
+				return false
+			}
+		}
+	}
 	if s.hasModRules {
 		for _, gr := range activeGroups {
 			if gr.hasAdvanced && groupNeedsFullEvalBytes(gr, domain) {
@@ -1910,6 +2081,13 @@ func (e *Engine) IsAllowedBytesForClient(domain []byte, clientIP netip.Addr, cli
 	}
 
 	// 3. Allow rules across all active groups
+	if co != nil && co.hasRules {
+		for _, gid := range activeGroupIDs {
+			if cgr := co.groups[gid]; cgr != nil && groupAllowsBytes(cgr, domain) {
+				return true
+			}
+		}
+	}
 	for _, gr := range activeGroups {
 		if groupAllowsBytes(gr, domain) {
 			return true
@@ -1922,6 +2100,13 @@ func (e *Engine) IsAllowedBytesForClient(domain []byte, clientIP netip.Addr, cli
 	}
 
 	// 4. Block rules across all active groups
+	if co != nil && co.hasRules {
+		for _, gid := range activeGroupIDs {
+			if cgr := co.groups[gid]; cgr != nil && groupBlocksBytes(cgr, domain) {
+				return false
+			}
+		}
+	}
 	for _, gr := range activeGroups {
 		if groupBlocksBytes(gr, domain) {
 			return false

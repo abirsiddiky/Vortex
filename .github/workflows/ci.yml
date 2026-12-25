@@ -20,6 +20,18 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
+      - name: Go vet & test-compile for 32-bit armv7 (alignment check)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm
+          GOARM: "7"
+        run: |
+          go vet ./...
+          for pkg in $(go list ./...); do
+            go test -c -o /dev/null "$pkg"
+          done
+
       - name: Go unit tests with race detector
         run: go test -race -count=1 ./...
 

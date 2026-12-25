@@ -159,6 +159,7 @@ type ClientPolicy struct {
 	ParentalCategories []string  `json:"parental_categories,omitempty"`
 	BlockedServices    []string  `json:"blocked_services,omitempty"`
 	BlockMode          string    `json:"block_mode,omitempty"`
+	AAAAPolicy         string    `json:"aaaa_policy,omitempty"` // "", "pass", "filter-when-ipv6-down", or "always-filter"
 	CustomUpstreams    []string  `json:"custom_upstreams,omitempty"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
